@@ -1,62 +1,79 @@
 """
-══════════════════════════════════════════════════════════════════════════════
-MENACRAFT TRUSTCHECK — PIPELINE A: Content Authenticity
-══════════════════════════════════════════════════════════════════════════════
+Axis A: content authenticity (is this image AI-generated?).
 
-Determines whether an image is AI-generated or has been digitally manipulated
-using TWO independent detection methods fused together:
+Three detectors are combined:
 
-  Method 1 — Vision LLM Forensic Analysis (OpenRouter)
-    • Sends image to a multimodal LLM with a detailed forensic prompt
-    • Checks for anatomical errors, lighting inconsistencies, AI smoothing etc.
-    • Weight: 60% of final confidence
+  * a vision LLM given a forensic checklist (generalist, often over-confident)
+  * a Hugging Face real-vs-AI classifier            (see latent_manifold_detector)
+  * an autoencoder reconstruction-distance test     (see latent_manifold_detector)
 
-  Method 2 — Latent Manifold Reconstruction Error (Math / VAE)
-    • Passes image through Stable Diffusion VAE (encode → decode)
-    • Measures MSE/PSNR reconstruction error
-    • AI-generated images reconstruct perfectly (low MSE)
-    • Real photos do not fit the AI manifold (high MSE)
-    • Weight: 40% of final confidence
-    • Model: stabilityai/sd-vae-ft-mse (FREE, ~335 MB, no token needed)
+Each one yields P(AI) or nothing. They are fused by weighted log-odds
+averaging,
 
-Returns a structured result dict with:
-  - verdict: "likely_authentic" | "likely_ai_generated" | "inconclusive"
-  - confidence: float 0-1
-  - details: human-readable explanation
-  - vae_analysis: sub-dict with MSE/PSNR scores from the math method
-══════════════════════════════════════════════════════════════════════════════
+    P = sigmoid( sum_i w_i * logit(p_i) / sum_i w_i ),   over available i,
+
+so a detector that is down or inconclusive simply drops out. The LLM's
+probability is clipped to [1 - LLM_MAX_PROB, LLM_MAX_PROB] before fusion,
+because a general-purpose model's self-reported confidence is not a
+calibrated probability; a confident specialist classifier therefore wins
+over an unsure LLM without any special-case branches.
+
+Prompt-injection guard: the vision LLM reads any text drawn into the image,
+so it is the one detector an attacker can talk to. It can raise the risk on
+its own, but an authentic-leaning LLM vote only counts when at least one
+non-LLM detector (HF classifier or VAE) is available and does not point to
+AI; otherwise it is fused as neutral and the verdict is at most
+"inconclusive" (``authentic_guard`` is then true).
+
+Returned keys (all callers rely on these): verdict, confidence, details,
+model_used, sha256, indicators, math_analysis, llm_risk_score,
+math_risk_score, fused_risk_score. Added: ai_probability, signals,
+authentic_guard.
 """
 
+from __future__ import annotations
+
 import hashlib
+import io
 import json
-import re
 import logging
-from typing import Dict, Any
-from llm_router import route_vision, route_text, encode_image_to_base64
+import re
+from typing import Any
+
+from forensics_math import (
+    Signal,
+    env_float,
+    finite_or_none,
+    fuse_log_odds,
+    prob_to_verdict,
+    shrink_prob,
+    verdict_to_prob,
+)
+from llm_router import encode_image_to_base64, route_vision
 
 logger = logging.getLogger("trustcheck.authenticity")
 
-# Lazy-import the VAE detector so the app starts even if torch/diffusers are
-# not yet installed (graceful degradation).
-def _try_vae_analysis(image_bytes: bytes) -> Dict[str, Any] | None:
-    """
-    Run the combined math-based AI detector (HF Classifier + VAE Manifold).
-    Returns None if unavailable (torch/diffusers not installed).
-    """
+VALID_VERDICTS = ("likely_authentic", "likely_ai_generated", "inconclusive")
+LLM_SIGNAL = "vision_llm"
+
+
+def _try_vae_analysis(image_bytes: bytes) -> dict[str, Any] | None:
+    """Run the math detectors; None if torch/diffusers are not installed."""
     try:
         from latent_manifold_detector import analyze_math_combined
-        return analyze_math_combined(image_bytes)
-    except ImportError:
-        logger.warning("[Authenticity] Math detector unavailable — torch/diffusers not installed.")
+    except ImportError as exc:
+        logger.warning("Math detector unavailable: %s", exc)
         return None
-    except Exception as e:
-        logger.warning(f"[Authenticity] Math detector failed: {e}")
+    try:
+        return analyze_math_combined(image_bytes)
+    except Exception as exc:
+        logger.warning("Math detector failed: %s", exc)
         return None
 
 
 def compute_file_hash(file_bytes: bytes) -> str:
-    """Compute SHA-256 hash of the uploaded file for integrity verification."""
-    return hashlib.sha256(file_bytes).hexdigest()
+    """SHA-256 of the uploaded file, used as the cache / integrity key."""
+    return hashlib.sha256(file_bytes or b"").hexdigest()
 
 
 FORENSIC_PROMPT = """You are a Lead Digital Forensics Investigator at a top OSINT agency.
@@ -89,155 +106,228 @@ Output MUST be EXACTLY this JSON:
 }"""
 
 
-def analyze_image_authenticity(image_bytes: bytes) -> Dict[str, Any]:
-    """
-    Run AI-generated image detection using two independent methods:
-      1. Vision LLM forensic analysis (OpenRouter) — 60% weight
-      2. Latent Manifold VAE reconstruction error (Math) — 40% weight
+def _weights() -> dict[str, float]:
+    return {
+        "llm": env_float("TRUSTCHECK_W_LLM", 0.30),
+        "math": env_float("TRUSTCHECK_W_MATH", 0.70),
+        "llm_max_prob": env_float("TRUSTCHECK_LLM_MAX_PROB", 0.90),
+    }
 
-    If the Vision LLM is unavailable, falls back to Groq/DeepSeek text heuristic.
-    If the VAE is unavailable (torch not installed), gracefully skips it.
-    The two verdicts are fused into a single weighted confidence score.
+
+# ---------------------------------------------------------------------------
+# Vision LLM
+# ---------------------------------------------------------------------------
+
+
+def _prepare_llm_image(image_bytes: bytes) -> bytes:
+    """
+    The router labels every image as JPEG and vision endpoints reject huge
+    payloads, so anything that is not a reasonably sized JPEG/PNG/WebP is
+    re-encoded (max side 2048, JPEG q95). Vision models downscale to about
+    1-1.5 megapixels internally, so nothing useful is lost.
+    """
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(image_bytes)) as probe:
+            fmt = probe.format
+            w, h = probe.size
+        if fmt in ("JPEG", "PNG", "WEBP") and max(w, h) <= 2048 and len(image_bytes) <= 4_000_000:
+            return image_bytes
+        from forensics_math import decode_image
+
+        img = decode_image(image_bytes).rgb.copy()
+        img.thumbnail((2048, 2048))
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=95)
+        return buf.getvalue()
+    except Exception:
+        return image_bytes
+
+
+def _run_vision_llm(image_bytes: bytes, sha256: str) -> dict[str, Any] | None:
+    try:
+        raw = route_vision(FORENSIC_PROMPT, encode_image_to_base64(_prepare_llm_image(image_bytes)))
+    except Exception as exc:
+        logger.warning("Vision LLM call failed: %s", exc)
+        return None
+    if not raw or (isinstance(raw, str) and raw.lstrip().startswith("[ERROR]")):
+        return None
+    return _parse_vision_response(raw, sha256)
+
+
+def analyze_image_authenticity(image_bytes: bytes) -> dict[str, Any]:
+    """
+    Run the vision LLM and the math detectors and fuse them.
+
+    The math detectors (HF API + local VAE) run while the LLM request is in
+    flight, so wall time is roughly max(LLM, math) rather than the sum.
     """
     sha256 = compute_file_hash(image_bytes)
+    if not image_bytes:
+        return _empty_result(sha256, "Empty file.")
     try:
-        # ══ METHOD 1: Vision LLM Forensic Analysis (60% weight) ══════════
-        logger.info("[Authenticity] Running Vision LLM forensic analysis...")
-        llm_result = None
-        image_b64 = encode_image_to_base64(image_bytes)
-        vision_raw = route_vision(FORENSIC_PROMPT, image_b64)
+        from concurrent.futures import ThreadPoolExecutor
 
-        if vision_raw and not (isinstance(vision_raw, str) and vision_raw.startswith("[ERROR]")):
-            llm_result = _parse_vision_response(vision_raw, sha256)
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="auth-llm") as pool:
+            llm_future = pool.submit(_run_vision_llm, image_bytes, sha256)
+            math_result = _try_vae_analysis(image_bytes)
+            llm_result = llm_future.result()
 
         if llm_result is None:
-            # Soft fallback: text LLM
-            logger.info("[Authenticity] Vision LLM failed, using text fallback...")
-            fallback_prompt = (
-                "You are a digital forensics expert. A user uploaded an image for analysis "
-                "but we couldn't run vision-based detection. Based on general knowledge, "
-                "what advice would you give for manually checking if an image is AI-generated? "
-                "Reply with a brief 2-3 sentence practical guide."
-            )
-            fb = route_text(fallback_prompt)
             llm_result = {
                 "verdict": "inconclusive",
                 "confidence": 0.0,
-                "details": (
-                    f"Vision detection unavailable. Manual verification recommended. {fb}"
-                    if isinstance(fb, str) and not fb.startswith("[ERROR]")
-                    else "Automated detection unavailable. Please verify the image manually."
-                ),
-                "model_used": "fallback_llm",
+                "details": "Vision LLM unavailable; result based on the math detectors only.",
+                "model_used": "none",
                 "sha256": sha256,
+                "available": False,
             }
-
-        # ══ METHOD 2: Latent Manifold VAE Reconstruction Error (40% weight) ══
-        logger.info("[Authenticity] Running Latent Manifold VAE analysis...")
-        vae_result = _try_vae_analysis(image_bytes)
-
-        # ══ FUSION: Combine both methods ═════════════════════════════════
-        final = _fuse_results(llm_result, vae_result, sha256)
-        return final
-
-    except Exception as e:
-        logger.error(f"[Authenticity] Pipeline crashed: {e}")
-        return {
-            "verdict": "inconclusive",
-            "confidence": 0.0,
-            "details": f"Forensic engine internal error: {str(e)}",
-            "model_used": "none",
-            "sha256": sha256,
-        }
+        return _fuse_results(llm_result, math_result, sha256)
+    except Exception as exc:
+        logger.exception("Authenticity pipeline crashed")
+        return _empty_result(sha256, f"Forensic engine internal error: {exc}")
 
 
-def _verdict_to_risk(verdict: str, confidence: float) -> float:
+def analyze_image_math_only(image_bytes: bytes) -> dict[str, Any]:
     """
-    Convert a verdict+confidence pair into a unified 0-1 risk score.
-    (1.0 = certainly AI-generated, 0.0 = certainly authentic)
+    Same contract as analyze_image_authenticity, but only the non-LLM
+    detectors (HF classifier + VAE) run. Used per video frame, where a vision
+    LLM call for every frame would be slow and costly.
     """
-    if verdict == "likely_ai_generated":
-        return confidence
-    elif verdict == "likely_authentic":
-        return 1.0 - confidence
-    else:  # inconclusive
-        return 0.5
+    sha256 = compute_file_hash(image_bytes)
+    if not image_bytes:
+        return _empty_result(sha256, "Empty file.")
+    no_llm = {
+        "verdict": "inconclusive",
+        "confidence": 0.0,
+        "details": "Vision LLM not used for this frame.",
+        "model_used": "none",
+        "sha256": sha256,
+        "available": False,
+    }
+    try:
+        return _fuse_results(no_llm, _try_vae_analysis(image_bytes), sha256)
+    except Exception as exc:
+        logger.exception("Math-only authenticity crashed")
+        return _empty_result(sha256, f"Forensic engine internal error: {exc}")
+
+
+def _empty_result(sha256: str, details: str) -> dict[str, Any]:
+    return {
+        "verdict": "inconclusive",
+        "confidence": 0.0,
+        "details": details,
+        "model_used": "none",
+        "sha256": sha256,
+        "indicators": [],
+        "math_analysis": {"status": "unavailable"},
+        "llm_risk_score": None,
+        "math_risk_score": None,
+        "fused_risk_score": None,
+        "ai_probability": None,
+        "signals": [],
+    }
+
+
+def _verdict_to_risk(verdict: str | None, confidence: Any) -> float | None:
+    """
+    Verdict + confidence -> P(AI). Confidence is read as P(verdict correct);
+    values below 0.5 carry no direction and count as 0.5. Inconclusive
+    verdicts return None, i.e. no evidence (they used to return 0.5, which
+    silently dragged every fusion towards the middle).
+    """
+    return verdict_to_prob(verdict, confidence)
 
 
 def _fuse_results(
-    llm: Dict[str, Any],
-    vae: Dict[str, Any] | None,
+    llm: dict[str, Any],
+    vae: dict[str, Any] | None,
     sha256: str,
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """
-    Fuse Vision LLM and Math Detector (HF Classifier + VAE) results.
+    Weighted log-odds fusion of the LLM and the math detectors.
 
-    DYNAMIC WEIGHT STRATEGY:
-    ─────────────────────────────────────────────────────────────────────
-    The HF Classifier (Organika/sdxl-detector) is a specialist model trained
-    specifically for AI image detection with ~99% accuracy. The Vision LLM
-    (llama-3.2-11b-vision) is a general-purpose model and can be wrong on
-    images that look "clean" or "professional" (common false positives).
-
-    When the HF classifier gives a DECISIVE result (hf_ai_score < 0.15 or
-    hf_ai_score > 0.85), it signals very high confidence. In this case we
-    TRUST THE SPECIALIST MORE than the generalist LLM:
-
-        HF decisive (very confident): Math 65%  / Vision LLM 35%
-        HF ambiguous (0.15–0.85):     Vision LLM 65% / Math 35%  (default)
-
-    This prevents the Vision LLM from overriding a highly confident
-    specialized detector — which caused real photos to be misclassified.
-    ─────────────────────────────────────────────────────────────────────
+    The math block contributes its individual signals (HF classifier, VAE)
+    with weights w_math * w_k / sum_k w_k, so the overall weight split is
+    LLM 30% / math 70% when everything is available (configurable via
+    TRUSTCHECK_W_LLM / TRUSTCHECK_W_MATH) and renormalises otherwise.
     """
-    llm_risk = _verdict_to_risk(llm.get("verdict", "inconclusive"), float(llm.get("confidence", 0.5)))
+    w = _weights()
+    llm_available = llm.get("available", True) and llm.get("verdict") in VALID_VERDICTS
+    llm_p = _verdict_to_risk(llm.get("verdict"), llm.get("confidence")) if llm_available else None
+    if llm_p is not None:
+        llm_p = shrink_prob(llm_p, w["llm_max_prob"])
 
-    # The math block is from analyze_math_combined() — read its fused verdict
-    math_verdict    = (vae or {}).get("fused_verdict")   or (vae or {}).get("vae_verdict")
-    math_confidence = (vae or {}).get("fused_confidence") or (vae or {}).get("vae_confidence") or 0.5
+    signals: list[Signal] = [Signal(LLM_SIGNAL, llm_p, w["llm"])]
 
-    if vae is not None and math_verdict and math_verdict != "inconclusive":
-        math_risk = _verdict_to_risk(math_verdict, float(math_confidence))
-
-        # ── Dynamic weight: specialist vs generalist ───────────────────
-        hf_ai_score = vae.get("hf_ai_score")
-        hf_is_decisive = (
-            hf_ai_score is not None
-            and (hf_ai_score < 0.15 or hf_ai_score > 0.85)
-        )
-        if hf_is_decisive:
-            # HF specialist is very confident → trust it more than the LLM
-            LLM_WEIGHT, MATH_WEIGHT = 0.35, 0.65
-            weight_note = "math_detector(65%) + vision_llm(35%) [HF decisive]"
+    math_p = None
+    if vae:
+        raw_signals = vae.get("signals")
+        if isinstance(raw_signals, list) and raw_signals:
+            avail = [
+                s
+                for s in raw_signals
+                if finite_or_none(s.get("probability")) is not None
+                and (finite_or_none(s.get("weight")) or 0) > 0
+            ]
+            wsum = sum(float(s["weight"]) for s in avail)
+            for s in avail:
+                signals.append(
+                    Signal(str(s.get("name")), float(s["probability"]), w["math"] * float(s["weight"]) / wsum)
+                )
         else:
-            # HF ambiguous → standard weighting
-            LLM_WEIGHT, MATH_WEIGHT = 0.65, 0.35
-            weight_note = "vision_llm(65%) + math_detector(35%)"
+            # older/foreign math result: use its fused verdict only
+            p = finite_or_none(vae.get("fused_ai_probability"))
+            if p is None:
+                p = _verdict_to_risk(
+                    vae.get("fused_verdict") or vae.get("vae_verdict"),
+                    vae.get("fused_confidence") or vae.get("vae_confidence"),
+                )
+            signals.append(Signal("math_detector", p, w["math"]))
+        math_p = finite_or_none(vae.get("fused_ai_probability"))
+        if math_p is None:
+            math_p = finite_or_none(vae.get("fused_risk_score"))
 
-        fused_risk = LLM_WEIGHT * llm_risk + MATH_WEIGHT * math_risk
-        method_note = f"{weight_note} [{vae.get('method', 'combined')}]"
-    else:
-        # Math unavailable or inconclusive → Vision LLM only
-        fused_risk  = llm_risk
-        method_note = llm.get("model_used", "vision_llm")
-
-    # Map fused risk score → final verdict + confidence
-    if fused_risk >= 0.55:
-        final_verdict = "likely_ai_generated"
-        final_confidence = round(fused_risk, 3)
-    elif fused_risk <= 0.40:
-        final_verdict = "likely_authentic"
-        final_confidence = round(1.0 - fused_risk, 3)
-    else:
-        final_verdict = "inconclusive"
-        final_confidence = round(0.5 - abs(fused_risk - 0.5), 3)
-
-    # Build detail string
-    llm_details = llm.get("details", "")
-    math_details = (
-        f" | Math: HF={vae.get('hf_ai_score')} MSE={vae.get('mse_score')} PSNR={vae.get('psnr_score')} dB → {math_verdict}"
-        if vae else " | Math Detector: unavailable"
+    # Prompt-injection guard: the vision LLM sees any text rendered in the
+    # image, so on its own it may raise the risk but never lower it. Unless a
+    # non-LLM detector is available and does not point to AI, an
+    # authentic-leaning LLM vote is fused as neutral (0.5) and the verdict
+    # can be at most "inconclusive" towards authentic.
+    independent_clear = any(
+        s.available and s.name != LLM_SIGNAL and (s.probability or 0.0) < 0.5 for s in signals
     )
+    authentic_guard = False
+    if not independent_clear and llm_p is not None and llm_p < 0.5:
+        signals[0] = Signal(LLM_SIGNAL, 0.5, signals[0].weight)
+        authentic_guard = True
+
+    fused, _ = fuse_log_odds(signals)
+    final_verdict, final_confidence = prob_to_verdict(fused)
+    if final_verdict == "likely_authentic" and not independent_clear:
+        final_verdict, final_confidence = prob_to_verdict(0.5)
+        authentic_guard = True
+
+    used = [s for s in signals if s.available]
+    if used:
+        wsum = sum(s.weight for s in used)
+        method_note = " + ".join(f"{s.name}({s.weight / wsum:.0%})" for s in used)
+    else:
+        method_note = "no detector available"
+
+    llm_details = llm.get("details", "") or ""
+    if vae:
+        math_details = (
+            f" | Math: HF={vae.get('hf_ai_score')} robust_PSNR={vae.get('robust_psnr_db')} dB"
+            f" -> {vae.get('fused_verdict')}"
+        )
+    else:
+        math_details = " | Math Detector: unavailable"
+    if authentic_guard:
+        math_details += (
+            " | No independent (non-LLM) detector supports an authentic verdict, "
+            "so the vision model alone cannot lower the risk."
+        )
 
     return {
         "verdict": final_verdict,
@@ -245,80 +335,124 @@ def _fuse_results(
         "details": llm_details + math_details,
         "model_used": method_note,
         "sha256": sha256,
-        "indicators": llm.get("indicators", []),
-        # Expose raw sub-results for transparency
+        "indicators": llm.get("indicators", []) or [],
         "math_analysis": vae if vae else {"status": "unavailable"},
-        "llm_risk_score": round(llm_risk, 3),
-        "math_risk_score": round(
-            _verdict_to_risk(math_verdict, float(math_confidence)), 3
-        ) if vae and math_verdict != "inconclusive" else None,
-        "fused_risk_score": round(fused_risk, 3),
+        "llm_risk_score": round(llm_p, 3) if llm_p is not None else None,
+        "math_risk_score": round(math_p, 3) if math_p is not None else None,
+        "fused_risk_score": round(fused, 3) if fused is not None else None,
+        "ai_probability": round(fused, 4) if fused is not None else None,
+        "signals": [
+            {
+                "name": s.name,
+                "probability": None if s.probability is None else round(float(s.probability), 4),
+                "weight": round(s.weight, 4),
+                "available": s.available,
+            }
+            for s in signals
+        ],
+        "authentic_guard": authentic_guard,
     }
 
 
+# ---------------------------------------------------------------------------
+# LLM response parsing
+# ---------------------------------------------------------------------------
 
-def _parse_vision_response(response: str, sha256: str) -> Dict[str, Any] | None:
-    """Parse the vision LLM JSON response into a structured result."""
-    text = response if isinstance(response, str) else str(response)
 
-    # Try to extract JSON from the response
-    json_match = re.search(r'\{[^{}]*"verdict"[^{}]*\}', text, re.DOTALL)
-    if not json_match:
-        # Try more aggressively
-        json_match = re.search(r'\{.*?\}', text, re.DOTALL)
-
-    if json_match:
+def _iter_json_objects(text: str):
+    """Yield every top-level JSON object embedded in free text."""
+    decoder = json.JSONDecoder()
+    i = text.find("{")
+    while i != -1:
         try:
-            data = json.loads(json_match.group())
-            verdict = data.get("verdict", "inconclusive")
-            # Normalize verdict
-            if verdict not in ("likely_authentic", "likely_ai_generated", "inconclusive"):
-                if "authentic" in verdict.lower() or "real" in verdict.lower():
-                    verdict = "likely_authentic"
-                elif "ai" in verdict.lower() or "generated" in verdict.lower() or "fake" in verdict.lower():
-                    verdict = "likely_ai_generated"
-                else:
-                    verdict = "inconclusive"
+            obj, end = decoder.raw_decode(text, i)
+        except ValueError:
+            i = text.find("{", i + 1)
+            continue
+        if isinstance(obj, dict):
+            yield obj
+        i = text.find("{", end)
 
-            confidence = float(data.get("confidence", 0.5))
-            confidence = max(0.0, min(1.0, confidence))
 
-            return {
-                "verdict": verdict,
-                "confidence": confidence,
-                "details": data.get("details", "Analysis completed."),
-                "model_used": "vision_llm",
-                "sha256": sha256,
-                "indicators": data.get("indicators_found", []),
-            }
-        except (json.JSONDecodeError, ValueError):
-            pass
+def _normalise_verdict(value: Any) -> str:
+    v = str(value or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if v in VALID_VERDICTS:
+        return v
+    if any(neg in v for neg in ("not_ai", "no_ai", "not_generated", "not_fake", "non_ai")):
+        return "likely_authentic"
+    if "authentic" in v or "real" in v or "genuine" in v:
+        return "likely_authentic"
+    if "ai" in v.split("_") or "generated" in v or "fake" in v or "synthetic" in v:
+        return "likely_ai_generated"
+    return "inconclusive"
 
-    # If JSON parsing failed, try to interpret the text directly
-    text_lower = text.lower()
-    if any(kw in text_lower for kw in ("ai-generated", "ai generated", "artificially", "synthetic", "generated by")):
+
+def _parse_confidence(value: Any) -> float:
+    if isinstance(value, str):
+        m = re.search(r"-?\d+(?:\.\d+)?", value)
+        is_percent = "%" in value
+        value = float(m.group()) if m else None
+        if value is not None and is_percent:
+            value /= 100.0
+    c = finite_or_none(value)
+    if c is None:
+        return 0.5
+    if 1.0 < c <= 100.0:
+        c /= 100.0
+    return max(0.0, min(1.0, c))
+
+
+_NEGATED_AI = re.compile(
+    r"\b(not|no|isn'?t|is not|without|neither|nor|never|unlikely to be)\b[^.]{0,40}"
+    r"\b(ai[- ]generated|artificial|synthetic|generated)\b"
+)
+_AI_PHRASES = re.compile(
+    r"\b(ai[- ]generated|artificially generated|synthetic image|generated\s+(?:by|with)\s+an?\s+(?:ai|model|diffusion))\b"
+)
+_AUTH_PHRASES = re.compile(r"\b(authentic|genuine|real photograph|real photo|not ai)\b")
+_NEGATED_AUTH = re.compile(r"\b(not|isn'?t|is not|no longer)\b[^.]{0,20}\b(authentic|genuine|real)\b")
+
+
+def _parse_vision_response(response: Any, sha256: str) -> dict[str, Any] | None:
+    """Parse the vision LLM reply into a verdict dict."""
+    text = response if isinstance(response, str) else str(response)
+    text = re.sub(r"```(?:json)?", "", text)
+
+    candidates = [o for o in _iter_json_objects(text) if "verdict" in o]
+    if candidates:
+        data = candidates[-1]  # the final answer comes after any reasoning
+        indicators = data.get("indicators_found", data.get("indicators", []))
+        if not isinstance(indicators, list):
+            indicators = [str(indicators)]
         return {
-            "verdict": "likely_ai_generated",
-            "confidence": 0.7,
-            "details": text[:500],
+            "verdict": _normalise_verdict(data.get("verdict")),
+            "confidence": _parse_confidence(data.get("confidence")),
+            "details": str(data.get("details") or "Analysis completed."),
             "model_used": "vision_llm",
             "sha256": sha256,
-        }
-    elif any(kw in text_lower for kw in ("authentic", "genuine", "real photograph", "not ai")):
-        return {
-            "verdict": "likely_authentic",
-            "confidence": 0.7,
-            "details": text[:500],
-            "model_used": "vision_llm",
-            "sha256": sha256,
+            "indicators": [str(i) for i in indicators][:20],
         }
 
+    # Free text: only trust clear statements, and respect negation
+    # ("this is not AI-generated" must not count as an AI verdict).
+    low = text.lower()
+    ai_hit = bool(_AI_PHRASES.search(low)) and not _NEGATED_AI.search(low)
+    auth_hit = (bool(_AUTH_PHRASES.search(low)) and not _NEGATED_AUTH.search(low)) or bool(
+        _NEGATED_AI.search(low)
+    )
+    if ai_hit and not auth_hit:
+        verdict, conf = "likely_ai_generated", 0.6
+    elif auth_hit and not ai_hit:
+        verdict, conf = "likely_authentic", 0.6
+    else:
+        verdict, conf = "inconclusive", 0.5
     return {
-        "verdict": "inconclusive",
-        "confidence": 0.5,
+        "verdict": verdict,
+        "confidence": conf,
         "details": text[:500] if text else "Analysis returned no structured result.",
         "model_used": "vision_llm",
         "sha256": sha256,
+        "indicators": [],
     }
 
 
