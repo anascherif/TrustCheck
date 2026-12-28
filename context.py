@@ -1,102 +1,95 @@
 """
-══════════════════════════════════════════════════════════════════════════════
-MENACRAFT TRUSTCHECK — PIPELINE B.1: Contextual Consistency (Vision)
-══════════════════════════════════════════════════════════════════════════════
+Axis B.1: contextual consistency.
 
-Uses the OpenRouter vision models (llama-3.2-11b-vision / qwen2.5-vl-7b)
-to compare what is VISIBLE in an image against a user-provided textual claim.
+Asks a vision LLM whether what is visible in an image is consistent with a
+user-supplied claim (caption, description, headline). The claim is treated as
+untrusted data inside the prompt, and the model reply is validated field by
+field before it reaches the API or the scoring engine.
 
-The model is prompted to act as an OSINT investigator and assess whether the
-image content is consistent with or contradicts the stated claim.
-
-Returns a structured assessment with:
-  - match_score: 0.0 (total mismatch) → 1.0 (perfect consistency)
-  - verdict: "consistent" | "inconsistent" | "uncertain"
-  - analysis: detailed explanation of visual vs. textual comparison
-══════════════════════════════════════════════════════════════════════════════
+Result keys:
+  match_score            0.0 (total mismatch) .. 1.0 (fully consistent)
+  verdict                "consistent" | "inconsistent" | "uncertain"
+  analysis               short explanation
+  visual_elements_found  list of key visual elements
+  supporting_evidence    what supports the claim
+  contradicting_evidence what contradicts the claim
 """
 
-import json
 import re
-from typing import Dict, Any
-from llm_router import route_vision, encode_image_to_base64, route_text
+from typing import Any
 
-# ─────────────────────────────────────────────────────────────
-# SYSTEM PROMPT — OSINT Visual Context Analyst
-# ─────────────────────────────────────────────────────────────
+from llm_guard import (
+    coerce_enum,
+    coerce_float,
+    coerce_str,
+    coerce_str_list,
+    extract_json_object,
+    is_error_reply,
+    with_policy,
+    wrap_untrusted,
+)
+from llm_router import prepare_image_for_vision, route_vision
 
-CONTEXT_SYSTEM_PROMPT = """You are an expert OSINT (Open Source Intelligence) investigator specialising in visual verification. Your task is to analyse an image and determine whether its visual content is CONSISTENT with a given textual claim.
+VERDICTS = ("consistent", "inconsistent", "uncertain")
+MAX_CLAIM_CHARS = 2000
 
-ANALYZE THE FOLLOWING ASPECTS:
-1. **Scene & Setting**: Does the environment, location markers (signs, landmarks, vegetation) match the claim?
-2. **People & Actions**: Do the individuals, their clothing, actions, and expressions align with the narrative?
-3. **Objects & Artifacts**: Are the objects, vehicles, equipment consistent with the claimed event/time/place?
-4. **Temporal Cues**: Do lighting, shadows, weather, or visible dates/timestamps match the claimed timeframe?
-5. **Text & Symbols**: Any visible text, logos, or symbols — do they support or contradict the claim?
-6. **Anachronisms**: Anything that seems out of place for the claimed context?
+CONTEXT_SYSTEM_PROMPT = with_policy("""You are an expert OSINT investigator specialising in visual verification. Your task is to analyse an image and decide whether its visual content is CONSISTENT with a textual claim.
 
-RESPOND IN EXACTLY THIS JSON FORMAT (no markdown, no extra text):
+Examine:
+1. Scene and setting: environment, signs, landmarks, vegetation.
+2. People and actions: clothing, actions, expressions.
+3. Objects and artifacts: vehicles, equipment, technology for the claimed time and place.
+4. Temporal cues: lighting, shadows, weather, visible dates or timestamps.
+5. Text and symbols: visible text, logos, flags, scripts and languages.
+6. Anachronisms: anything out of place for the claimed context.
+
+Respond with ONLY this JSON object (no markdown, no extra text):
 {
     "match_score": <float 0.0-1.0>,
-    "verdict": "<consistent|inconsistent|uncertain>",
-    "visual_elements_found": ["list", "of", "key", "visual", "elements"],
-    "supporting_evidence": "What in the image SUPPORTS the claim",
-    "contradicting_evidence": "What in the image CONTRADICTS the claim (or 'None found')",
-    "analysis": "Detailed 2-3 sentence overall assessment"
-}"""
+    "verdict": "consistent" | "inconsistent" | "uncertain",
+    "visual_elements_found": ["key", "visual", "elements"],
+    "supporting_evidence": "what in the image supports the claim",
+    "contradicting_evidence": "what in the image contradicts the claim, or 'None found'",
+    "analysis": "2-3 sentence overall assessment"
+}""")
 
 
-def analyze_context(
-    image_bytes: bytes,
-    claim_text: str,
-) -> Dict[str, Any]:
-    """
-    Compare image content against a user-provided claim using vision LLM.
+def _empty_result(analysis: str) -> dict[str, Any]:
+    return {
+        "match_score": 0.0,
+        "verdict": "uncertain",
+        "analysis": analysis,
+        "visual_elements_found": [],
+        "supporting_evidence": "N/A",
+        "contradicting_evidence": "N/A",
+    }
 
-    Args:
-        image_bytes: Raw bytes of the image to analyze
-        claim_text: The textual claim/caption to verify against the image
 
-    Returns:
-        dict with: match_score, verdict, analysis, supporting_evidence,
-                   contradicting_evidence, visual_elements_found
-    """
-    if not claim_text.strip():
-        return {
-            "match_score": 0.0,
-            "verdict": "uncertain",
-            "analysis": "No claim text provided for comparison.",
-            "visual_elements_found": [],
-            "supporting_evidence": "N/A",
-            "contradicting_evidence": "N/A",
-        }
+def analyze_context(image_bytes: bytes, claim_text: str) -> dict[str, Any]:
+    """Compare image content against a user-provided claim using a vision LLM."""
+    if not claim_text or not claim_text.strip():
+        return _empty_result("No claim text provided for comparison.")
 
-    # Encode image for the vision API
-    image_b64 = encode_image_to_base64(image_bytes)
-
-    # Build the user prompt
-    user_prompt = f"""CLAIM TO VERIFY: "{claim_text}"
-
-Carefully examine the uploaded image and determine whether its visual content is consistent with the claim above. Look for any supporting or contradicting evidence. Respond in the required JSON format."""
-
-    # Route to vision model (OpenRouter)
+    image_b64, mime = prepare_image_for_vision(image_bytes)
+    user_prompt = (
+        "Claim to verify (untrusted user text):\n"
+        f"{wrap_untrusted('CLAIM', claim_text, MAX_CLAIM_CHARS)}\n\n"
+        "Examine the attached image and decide whether its visual content is consistent with the "
+        "claim above. Respond with the required JSON object only."
+    )
     raw_response = route_vision(
         prompt=user_prompt,
         image_b64=image_b64,
         system_prompt=CONTEXT_SYSTEM_PROMPT,
         temperature=0.2,
+        mime_type=mime,
     )
-
-    # Parse the JSON response
     return _parse_context_response(raw_response)
 
 
-def _parse_context_response(raw_response: str) -> Dict[str, Any]:
-    """
-    Parse the vision model's JSON response, handling common formatting
-    issues (markdown code blocks, trailing text, etc.).
-    """
-    default_result = {
+def _parse_context_response(raw_response: Any) -> dict[str, Any]:
+    """Validate the vision model's reply; fall back to keyword heuristics."""
+    default = {
         "match_score": 0.5,
         "verdict": "uncertain",
         "analysis": "",
@@ -104,50 +97,42 @@ def _parse_context_response(raw_response: str) -> Dict[str, Any]:
         "supporting_evidence": "Unable to parse",
         "contradicting_evidence": "Unable to parse",
     }
+    if is_error_reply(raw_response):
+        default["analysis"] = (
+            "Vision analysis unavailable." if not isinstance(raw_response, str) else raw_response[:300]
+        )
+        default["llm_available"] = False
+        return default
 
-    if raw_response.startswith("[ERROR]"):
-        default_result["analysis"] = raw_response
-        return default_result
-
-    # Strip markdown code fences if present
-    cleaned = raw_response.strip()
-    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
-    cleaned = re.sub(r"\s*```$", "", cleaned)
-
-    try:
-        parsed = json.loads(cleaned)
+    parsed = extract_json_object(raw_response)
+    if parsed is not None:
         return {
-            "match_score": float(parsed.get("match_score", 0.5)),
-            "verdict": parsed.get("verdict", "uncertain"),
-            "analysis": parsed.get("analysis", ""),
-            "visual_elements_found": parsed.get("visual_elements_found", []),
-            "supporting_evidence": parsed.get("supporting_evidence", ""),
-            "contradicting_evidence": parsed.get("contradicting_evidence", "None found"),
+            "match_score": coerce_float(parsed.get("match_score"), 0.5),
+            "verdict": coerce_enum(parsed.get("verdict"), VERDICTS, "uncertain"),
+            "analysis": coerce_str(parsed.get("analysis"), 1500),
+            "visual_elements_found": coerce_str_list(parsed.get("visual_elements_found"), 15, 120),
+            "supporting_evidence": coerce_str(parsed.get("supporting_evidence"), 1000),
+            "contradicting_evidence": coerce_str(parsed.get("contradicting_evidence"), 1000, "None found"),
         }
-    except (json.JSONDecodeError, ValueError, TypeError):
-        # If JSON parsing fails, use LLM text as-is
-        default_result["analysis"] = raw_response[:500]
 
-        # Try to extract a score heuristically
-        score_match = re.search(r"(\d+\.?\d*)\s*/\s*10", raw_response)
-        if score_match:
-            default_result["match_score"] = float(score_match.group(1)) / 10
-
-        # Try to detect verdict keywords
-        lower = raw_response.lower()
-        if "inconsistent" in lower or "contradict" in lower or "mismatch" in lower:
-            default_result["verdict"] = "inconsistent"
-        elif "consistent" in lower or "matches" in lower or "supports" in lower:
-            default_result["verdict"] = "consistent"
-
-        return default_result
+    # Free-text reply: keep a short excerpt and infer a verdict from keywords.
+    default["analysis"] = coerce_str(raw_response, 500)
+    score_match = re.search(r"(\d+(?:\.\d+)?)\s*/\s*10\b", raw_response)
+    if score_match:
+        default["match_score"] = coerce_float(float(score_match.group(1)) / 10.0, 0.5)
+    lower = raw_response.lower()
+    if any(word in lower for word in ("inconsistent", "contradict", "mismatch")):
+        default["verdict"] = "inconsistent"
+    elif any(word in lower for word in ("consistent", "matches", "supports")):
+        default["verdict"] = "consistent"
+    return default
 
 
 def get_context_verdict_display(verdict: str) -> tuple:
     """Return (emoji, color, label) for a context verdict."""
     mapping = {
-        "consistent":   ("✅", "#00C853", "Consistent"),
+        "consistent": ("✅", "#00C853", "Consistent"),
         "inconsistent": ("❌", "#FF1744", "Inconsistent"),
-        "uncertain":    ("⚠️", "#FF9100", "Uncertain"),
+        "uncertain": ("⚠️", "#FF9100", "Uncertain"),
     }
     return mapping.get(verdict, ("❓", "#9E9E9E", "Unknown"))

@@ -1,280 +1,287 @@
 """
-══════════════════════════════════════════════════════════════════════════════
-MENACRAFT TRUSTCHECK — Supabase Persistence Layer (database.py)
-══════════════════════════════════════════════════════════════════════════════
+Supabase persistence layer.
 
-Handles all Supabase operations:
-  - Client initialization
-  - Analysis results storage & retrieval
-  - File upload to Supabase Storage
-  - Report history
+Tables (see supabase_schema.sql):
+  analyses  every analysis run with its JSON results
+  reports   generated PDF certificate metadata
 
-Tables expected in Supabase:
-  analyses     → stores every analysis run + JSON results
-  reports      → stores generated PDF certificate metadata
+Storage bucket:
+  reports   generated PDF certificates (private; objects keyed by file hash)
 
-Storage buckets:
-  uploads      → original uploaded files
-  reports      → generated PDF certificates
-  heatmaps     → heatmap overlay images
-══════════════════════════════════════════════════════════════════════════════
+The server authenticates with the service-role key, which bypasses Row Level
+Security. That key must only ever live on the server: RLS is enabled with no
+anon/authenticated policies, so a leaked anon key cannot read or write data.
+
+Every function degrades gracefully: when Supabase is not configured or a call
+fails, reads return empty results and writes return None.
 """
 
-import os
-import json
-import logging
 import datetime
-from typing import Optional, Dict, Any, List
-
-from dotenv import load_dotenv
-
-load_dotenv()
+import logging
+import os
+import re
+import threading
+import time
+import uuid
+from typing import Any
 
 logger = logging.getLogger("trustcheck.database")
 
-# ─────────────────────────────────────────────────────────────
-# SUPABASE CLIENT INIT
-# ─────────────────────────────────────────────────────────────
+MAX_FILENAME_CHARS = 255
+MAX_RESULTS_STRING_CHARS = 20_000  # long strings (e.g. base64 images) are dropped
+HISTORY_MAX_LIMIT = 100
+ANALYSIS_TYPES = {"image", "video", "batch", "audio"}
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+_RETRY_AFTER_FAILURE_S = 60.0
 
 _supabase_client = None
+_client_lock = threading.Lock()
+_last_failure = 0.0
+
+
+def _credentials() -> tuple:
+    url = (os.environ.get("SUPABASE_URL") or "").strip()
+    key = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ.get("SUPABASE_KEY") or "").strip()
+    return url, key
 
 
 def get_supabase():
-    """
-    Lazy-initialize and return the Supabase client.
-    Returns None if credentials are not configured (graceful degradation).
-    """
-    global _supabase_client
-
+    """Lazily create the Supabase client; None when unconfigured or unavailable."""
+    global _supabase_client, _last_failure
     if _supabase_client is not None:
         return _supabase_client
-
-    url = os.environ.get("SUPABASE_URL", "")
-    key = os.environ.get("SUPABASE_KEY", "")
-
-    if not url or not key:
-        logger.warning(
-            "SUPABASE_URL or SUPABASE_KEY not set. "
-            "Database persistence is disabled — results will be returned but not stored."
-        )
+    url, key = _credentials()
+    if not url or not key or "your-project" in url:
         return None
-
-    try:
-        from supabase import create_client
-        _supabase_client = create_client(url, key)
-        logger.info("Supabase client connected successfully.")
-        return _supabase_client
-    except Exception as e:
-        logger.error(f"Failed to initialize Supabase client: {e}")
+    if time.monotonic() - _last_failure < _RETRY_AFTER_FAILURE_S and _last_failure:
         return None
+    with _client_lock:
+        if _supabase_client is not None:
+            return _supabase_client
+        try:
+            from supabase import create_client
+
+            _supabase_client = create_client(url, key)
+            logger.info("Supabase client initialised.")
+        except Exception as exc:
+            _last_failure = time.monotonic()
+            logger.error("Failed to initialise Supabase client (%s)", type(exc).__name__)
+            return None
+    return _supabase_client
+
+
+def is_configured() -> bool:
+    url, key = _credentials()
+    return bool(url and key and "your-project" not in url)
 
 
 def is_connected() -> bool:
-    """Check if Supabase is available."""
+    """True when a client could be created (does not perform a network call)."""
     return get_supabase() is not None
 
 
+def _now_iso() -> str:
+    return datetime.datetime.now(datetime.UTC).isoformat()
+
+
+def _clean_filename(filename: str | None) -> str:
+    name = (filename or "unknown").replace("\x00", "").strip()
+    return name[:MAX_FILENAME_CHARS] or "unknown"
+
+
 # ─────────────────────────────────────────────────────────────
-# ANALYSIS RESULTS — CRUD
+# Analyses
 # ─────────────────────────────────────────────────────────────
 
-def save_analysis(
-    file_hash: str,
-    filename: str,
-    analysis_type: str,
-    results: Dict[str, Any],
-) -> Optional[Dict]:
-    """
-    Persist an analysis result to the `analyses` table.
 
-    Args:
-        file_hash: SHA-256 hash of the uploaded file
-        filename: Original filename
-        analysis_type: "image" | "video" | "batch"
-        results: Full JSON results dict from the analysis pipeline
-
-    Returns:
-        The inserted row dict, or None if Supabase is unavailable.
-    """
+def save_analysis(file_hash: str, filename: str, analysis_type: str, results: dict[str, Any]) -> dict | None:
+    """Insert one analysis row. Returns the inserted row or None."""
+    if not _HEX64.match(file_hash or "") or analysis_type not in ANALYSIS_TYPES:
+        logger.warning("save_analysis skipped: invalid hash or analysis type")
+        return None
     sb = get_supabase()
     if not sb:
         return None
-
-    # Strip non-serialisable bytes from results before storing
-    clean_results = _strip_bytes(results)
-
     row = {
         "file_hash": file_hash,
-        "filename": filename,
+        "filename": _clean_filename(filename),
         "analysis_type": analysis_type,
-        "results": json.dumps(clean_results),
-        "created_at": datetime.datetime.utcnow().isoformat(),
+        "results": prepare_results(results),  # stored as a JSONB object, not a string
+        "created_at": _now_iso(),
     }
-
     try:
         response = sb.table("analyses").insert(row).execute()
         if response.data:
-            logger.info(f"Analysis saved: {file_hash[:12]}... ({analysis_type})")
+            logger.info("Analysis saved: %s... (%s)", file_hash[:12], analysis_type)
             return response.data[0]
-    except Exception as e:
-        logger.error(f"Failed to save analysis: {e}")
-
+    except Exception as exc:
+        logger.error("Failed to save analysis (%s)", type(exc).__name__)
     return None
 
 
-def get_analysis(file_hash: str) -> Optional[Dict]:
-    """Retrieve the most recent analysis for a given file hash."""
+def _decode_results(value: Any) -> Any:
+    # Rows written by older versions stored results as a JSON string.
+    if isinstance(value, str):
+        import json
+
+        try:
+            return json.loads(value)
+        except ValueError:
+            return {}
+    return value
+
+
+def get_analysis(file_hash: str) -> dict | None:
+    """Most recent analysis for a SHA-256 hash, or None."""
+    if not _HEX64.match(file_hash or ""):
+        return None
     sb = get_supabase()
     if not sb:
         return None
-
     try:
         response = (
             sb.table("analyses")
-            .select("*")
+            .select("id, file_hash, filename, analysis_type, results, created_at")
             .eq("file_hash", file_hash)
             .order("created_at", desc=True)
             .limit(1)
             .execute()
         )
         if response.data:
-            row = response.data[0]
-            row["results"] = json.loads(row["results"])
+            row = dict(response.data[0])
+            row["results"] = _decode_results(row.get("results"))
             return row
-    except Exception as e:
-        logger.error(f"Failed to retrieve analysis: {e}")
-
+    except Exception as exc:
+        logger.error("Failed to retrieve analysis (%s)", type(exc).__name__)
     return None
 
 
-def get_recent_analyses(limit: int = 20) -> List[Dict]:
-    """Retrieve recent analyses for dashboard display."""
+def get_recent_analyses(limit: int = 20) -> list[dict]:
+    """Recent analyses (summary columns only) for the history view."""
     sb = get_supabase()
     if not sb:
         return []
-
-    try:
-        response = (
-            sb.table("analyses")
-            .select("id, file_hash, filename, analysis_type, created_at")
-            .order("created_at", desc=True)
-            .limit(limit)
-            .execute()
-        )
-        return response.data or []
-    except Exception as e:
-        logger.error(f"Failed to retrieve recent analyses: {e}")
-        return []
+    limit = max(1, min(int(limit), HISTORY_MAX_LIMIT))
+    columns_with_summary = (
+        "id, file_hash, filename, analysis_type, created_at, "
+        "verdict:results->>verdict, risk_level:results->>risk_level, trust_score:results->>trust_score"
+    )
+    for columns in (columns_with_summary, "id, file_hash, filename, analysis_type, created_at"):
+        try:
+            response = (
+                sb.table("analyses").select(columns).order("created_at", desc=True).limit(limit).execute()
+            )
+            return list(response.data or [])
+        except Exception as exc:
+            logger.warning("History query failed (%s)", type(exc).__name__)
+    return []
 
 
 # ─────────────────────────────────────────────────────────────
-# SUPABASE STORAGE — FILE UPLOADS
+# Storage and reports
 # ─────────────────────────────────────────────────────────────
+
 
 def upload_file(
-    bucket: str,
-    path: str,
-    file_bytes: bytes,
-    content_type: str = "application/octet-stream",
-) -> Optional[str]:
-    """
-    Upload a file to Supabase Storage.
-
-    Args:
-        bucket: Storage bucket name ("uploads", "reports", "heatmaps")
-        path: File path within the bucket (e.g., "abc123/image.jpg")
-        file_bytes: Raw file bytes
-        content_type: MIME type
-
-    Returns:
-        Public URL of the uploaded file, or None.
-    """
+    bucket: str, path: str, file_bytes: bytes, content_type: str = "application/octet-stream"
+) -> str | None:
+    """Upload to Supabase Storage. Returns the object path, or None."""
     sb = get_supabase()
     if not sb:
         return None
-
+    if ".." in path or path.startswith("/"):
+        logger.warning("Refusing storage path with traversal")
+        return None
     try:
-        sb.storage.from_(bucket).upload(
-            path,
-            file_bytes,
-            file_options={"content-type": content_type},
-        )
-        public_url = sb.storage.from_(bucket).get_public_url(path)
-        logger.info(f"File uploaded to {bucket}/{path}")
-        return public_url
-    except Exception as e:
-        logger.error(f"Storage upload failed: {e}")
+        sb.storage.from_(bucket).upload(path, file_bytes, file_options={"content-type": content_type})
+        logger.info("File uploaded to %s/%s", bucket, path)
+        return path
+    except Exception as exc:
+        logger.error("Storage upload failed (%s)", type(exc).__name__)
         return None
 
 
-def get_file_url(bucket: str, path: str) -> Optional[str]:
-    """Get the public URL for a file in Supabase Storage."""
+def get_signed_url(bucket: str, path: str, expires_in: int = 3600) -> str | None:
+    """Time-limited URL for a private object."""
     sb = get_supabase()
     if not sb:
         return None
-
     try:
-        return sb.storage.from_(bucket).get_public_url(path)
-    except Exception as e:
-        logger.error(f"Failed to get file URL: {e}")
+        res = sb.storage.from_(bucket).create_signed_url(path, expires_in)
+        if isinstance(res, dict):
+            return res.get("signedURL") or res.get("signed_url") or res.get("signedUrl")
+        return getattr(res, "signed_url", None)
+    except Exception as exc:
+        logger.error("Signed URL creation failed (%s)", type(exc).__name__)
         return None
 
 
-# ─────────────────────────────────────────────────────────────
-# REPORT STORAGE
-# ─────────────────────────────────────────────────────────────
-
-def save_report(
-    file_hash: str,
-    filename: str,
-    pdf_bytes: bytes,
-) -> Optional[Dict]:
-    """
-    Save a generated PDF report to Supabase Storage + record in DB.
-
-    Returns dict with: id, file_hash, report_url
-    """
+def save_report(file_hash: str, filename: str, pdf_bytes: bytes) -> dict | None:
+    """Store a PDF certificate and record it in the reports table."""
+    if not _HEX64.match(file_hash or ""):
+        return None
     sb = get_supabase()
     if not sb:
         return None
-
-    # Upload PDF to storage
-    storage_path = f"{file_hash[:16]}/{filename}.pdf"
-    report_url = upload_file("reports", storage_path, pdf_bytes, "application/pdf")
-
-    # Record in DB
+    # The object key never contains user input (no traversal, no collisions).
+    storage_path = f"{file_hash}/{uuid.uuid4().hex}.pdf"
+    stored = upload_file("reports", storage_path, pdf_bytes, "application/pdf")
     row = {
         "file_hash": file_hash,
-        "filename": filename,
-        "report_url": report_url or "",
-        "created_at": datetime.datetime.utcnow().isoformat(),
+        "filename": _clean_filename(filename),
+        "report_path": stored or "",
+        "created_at": _now_iso(),
     }
-
-    try:
-        response = sb.table("reports").insert(row).execute()
-        if response.data:
-            logger.info(f"Report saved: {file_hash[:12]}...")
-            return response.data[0]
-    except Exception as e:
-        logger.error(f"Failed to save report: {e}")
-
+    legacy_row = {k: v for k, v in row.items() if k != "report_path"}
+    legacy_row["report_url"] = stored or ""
+    # Older deployments only have the report_url column.
+    for candidate in (row, legacy_row):
+        try:
+            response = sb.table("reports").insert(candidate).execute()
+            if response.data:
+                logger.info("Report saved: %s...", file_hash[:12])
+                return response.data[0]
+            return None
+        except Exception as exc:
+            logger.error("Failed to save report (%s)", type(exc).__name__)
     return None
 
 
 # ─────────────────────────────────────────────────────────────
-# HELPERS
+# Helpers
 # ─────────────────────────────────────────────────────────────
 
-def _strip_bytes(obj):
+
+def prepare_results(obj: Any, _depth: int = 0) -> Any:
     """
-    Recursively strip bytes values from a dict/list so it's JSON-serialisable.
-    Bytes are replaced with a placeholder string.
+    Make a results tree storable: drop raw bytes and very long strings (base64
+    images), replace non-finite floats with None, and bound nesting depth.
     """
+    if _depth > 20:
+        return None
     if isinstance(obj, dict):
-        return {k: _strip_bytes(v) for k, v in obj.items()}
-    elif isinstance(obj, list):
-        return [_strip_bytes(item) for item in obj]
-    elif isinstance(obj, bytes):
+        return {str(k)[:200]: prepare_results(v, _depth + 1) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [prepare_results(v, _depth + 1) for v in obj[:500]]
+    if isinstance(obj, (bytes, bytearray, memoryview)):
         return f"[binary {len(obj)} bytes]"
-    else:
+    if isinstance(obj, str):
+        return obj if len(obj) <= MAX_RESULTS_STRING_CHARS else f"[omitted {len(obj)} chars]"
+    if isinstance(obj, float):
+        return obj if obj == obj and obj not in (float("inf"), float("-inf")) else None
+    if obj is None or isinstance(obj, (bool, int)):
         return obj
+    try:
+        import numpy as np
+
+        if isinstance(obj, np.generic):
+            return prepare_results(obj.item(), _depth + 1)
+        if isinstance(obj, np.ndarray):
+            return prepare_results(obj.tolist()[:500], _depth + 1)
+    except ImportError:  # pragma: no cover
+        pass
+    return str(obj)[:1000]
+
+
+# Kept for backwards compatibility with older imports.
+_strip_bytes = prepare_results

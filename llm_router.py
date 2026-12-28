@@ -1,203 +1,359 @@
 """
-══════════════════════════════════════════════════════════════════════════════
-MENACRAFT TRUSTCHECK — LAYER 2: Smart Multi-Provider LLM Router
-══════════════════════════════════════════════════════════════════════════════
+Multi-provider LLM router.
 
-This is the CORE ENGINE of the platform. It routes every LLM request to the
-optimal provider based on task type, with automatic fallback chains and
-rate-limit retry logic.
+Routes each request to the best available provider for the task type, with
+fallback chains, bounded retries and a per-call deadline:
 
-ROUTING TABLE:
-  ✦ Fast Text    → Groq (llama-3.3-70b-versatile)
-  ✦ Reasoning    → DeepSeek (deepseek-chat)          [fallback from Groq]
-  ✦ Vision       → OpenRouter (llama-3.2-11b-vision)  [fallback: qwen2.5-vl-7b]
+  fast text  -> Groq (llama-3.3-70b-versatile), then DeepSeek
+  reasoning  -> DeepSeek (deepseek-chat), then Groq
+  vision     -> OpenRouter primary vision model, then a second vision model
 
-NO ANTHROPIC / CLAUDE DEPENDENCIES — strictly Groq + DeepSeek + OpenRouter.
-══════════════════════════════════════════════════════════════════════════════
+All providers expose the OpenAI-compatible /chat/completions contract and are
+called through one pooled ``requests.Session``. Routing functions never raise:
+on total failure they return a string starting with "[ERROR]" so callers can
+degrade gracefully.
+
+Model names and timeouts are configurable through environment variables
+(GROQ_MODEL, DEEPSEEK_MODEL, OPENROUTER_VISION_MODEL,
+OPENROUTER_VISION_FALLBACK_MODEL, LLM_TIMEOUT_SECONDS, LLM_MAX_RETRIES,
+LLM_ROUTE_DEADLINE_SECONDS).
 """
 
-import os
-import time
-import json
+from __future__ import annotations
+
 import base64
+import collections
+import datetime
+import io
 import logging
+import os
+import random
+import threading
+import time
+from typing import Any
+
 import requests
-from typing import Optional, Dict, Any, List
+from requests.adapters import HTTPAdapter
 
 logger = logging.getLogger("trustcheck.router")
 
 # ─────────────────────────────────────────────────────────────
-# PROVIDER CONFIGURATION
+# Provider configuration
 # ─────────────────────────────────────────────────────────────
 
-PROVIDERS = {
+PROVIDERS: dict[str, dict[str, Any]] = {
     "groq": {
         "name": "Groq",
         "base_url": "https://api.groq.com/openai/v1/chat/completions",
         "env_key": "GROQ_API_KEY",
-        "model": "llama-3.3-70b-versatile",
+        "model": os.environ.get("GROQ_MODEL", "llama-3.3-70b-versatile"),
         "emoji": "⚡",
-        "max_tokens": 4096,
+        "max_tokens": 2048,
+        "json_mode": True,
     },
     "deepseek": {
         "name": "DeepSeek",
         "base_url": "https://api.deepseek.com/v1/chat/completions",
         "env_key": "DEEPSEEK_API_KEY",
-        "model": "deepseek-chat",
+        "model": os.environ.get("DEEPSEEK_MODEL", "deepseek-chat"),
         "emoji": "🧠",
-        "max_tokens": 4096,
+        "max_tokens": 2048,
+        "json_mode": True,
     },
     "openrouter": {
         "name": "OpenRouter",
         "base_url": "https://openrouter.ai/api/v1/chat/completions",
         "env_key": "OPENROUTER_API_KEY",
-        "model": "meta-llama/llama-3.2-11b-vision-instruct",
-        "fallback_model": "qwen/qwq-32b-preview",
+        "model": os.environ.get("OPENROUTER_VISION_MODEL", "meta-llama/llama-3.2-11b-vision-instruct"),
+        # The fallback must also be a vision-capable model.
+        "fallback_model": os.environ.get("OPENROUTER_VISION_FALLBACK_MODEL", "qwen/qwen2.5-vl-72b-instruct"),
         "emoji": "👁️",
-        "max_tokens": 4096,
+        "max_tokens": 2048,
+        "json_mode": False,
     },
     "huggingface": {
         "name": "HuggingFace",
-        "base_url": "https://api-inference.huggingface.co/models/",
+        "base_url": "https://router.huggingface.co/hf-inference/models/",
         "env_key": "HF_API_KEY",
         "emoji": "🤗",
     },
 }
 
+RETRYABLE_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
+OPENROUTER_REFERER = (os.environ.get("PUBLIC_BASE_URL") or "").strip() or "https://trustcheck.local"
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(name, default))
+        return value if value > 0 else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _timeouts() -> tuple[float, float]:
+    read = _env_float("LLM_TIMEOUT_SECONDS", 30.0)
+    return (min(5.0, read), read)
+
+
+def _max_retries() -> int:
+    try:
+        return max(0, min(5, int(os.environ.get("LLM_MAX_RETRIES", "2"))))
+    except ValueError:
+        return 2
+
+
 # ─────────────────────────────────────────────────────────────
-# API KEY HELPERS
+# Shared HTTP session (connection pooling, thread-safe lazy init)
 # ─────────────────────────────────────────────────────────────
 
-def get_api_key(provider_id: str) -> Optional[str]:
-    """
-    Retrieve an API key from environment variables (loaded via .env / dotenv).
-    Returns None if the key is not set.
-    """
-    env_key = PROVIDERS[provider_id]["env_key"]
-    return os.environ.get(env_key, None)
+_session: requests.Session | None = None
+_session_lock = threading.Lock()
 
 
-def check_provider_status() -> Dict[str, bool]:
-    """
-    Returns a dict mapping each provider_id → True/False depending on
-    whether a valid API key is available.
-    """
+def get_session() -> requests.Session:
+    """Process-wide pooled session for all outbound provider calls."""
+    global _session
+    if _session is None:
+        with _session_lock:
+            if _session is None:
+                s = requests.Session()
+                adapter = HTTPAdapter(pool_connections=8, pool_maxsize=32, max_retries=0)
+                s.mount("https://", adapter)
+                s.mount("http://", adapter)
+                s.headers.update({"User-Agent": "TrustCheck/2.1"})
+                _session = s
+    return _session
+
+
+def close_session() -> None:
+    global _session
+    with _session_lock:
+        if _session is not None:
+            _session.close()
+            _session = None
+
+
+# ─────────────────────────────────────────────────────────────
+# API keys
+# ─────────────────────────────────────────────────────────────
+
+
+def get_api_key(provider_id: str) -> str | None:
+    """API key for a provider, or None when unset or blank."""
+    value = (os.environ.get(PROVIDERS[provider_id]["env_key"]) or "").strip()
+    return value or None
+
+
+def check_provider_status() -> dict[str, bool]:
+    """provider_id -> whether an API key is configured (not whether it works)."""
     return {pid: get_api_key(pid) is not None for pid in PROVIDERS}
 
 
 # ─────────────────────────────────────────────────────────────
-# CORE REQUEST FUNCTIONS
+# Low-level calls
 # ─────────────────────────────────────────────────────────────
+
+
+class ProviderError(RuntimeError):
+    """A provider call failed; ``reason`` is short and safe to show."""
+
+    def __init__(self, reason: str, status: int = 0, retry_after: float | None = None):
+        super().__init__(reason)
+        self.reason = reason
+        self.status = status
+        self.retry_after = retry_after
+
+
+def _retry_after_seconds(resp: requests.Response) -> float | None:
+    value = resp.headers.get("Retry-After")
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        return None
+
 
 def _call_openai_compatible(
     base_url: str,
     api_key: str,
     model: str,
-    messages: List[Dict],
-    max_tokens: int = 4096,
+    messages: list[dict],
+    max_tokens: int = 2048,
     temperature: float = 0.3,
-    extra_headers: Optional[Dict] = None,
-) -> Dict[str, Any]:
-    """
-    Generic caller for any OpenAI-compatible chat completions endpoint.
-    Used by Groq, DeepSeek, and OpenRouter since they all expose the
-    same /chat/completions contract.
-    """
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-    }
+    extra_headers: dict | None = None,
+    json_mode: bool = False,
+    timeout: tuple[float, float] | None = None,
+) -> dict[str, Any]:
+    """POST one chat completion. Raises ProviderError with a sanitized reason."""
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     if extra_headers:
         headers.update(extra_headers)
-
-    payload = {
+    payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
         "max_tokens": max_tokens,
         "temperature": temperature,
     }
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
+    try:
+        resp = get_session().post(base_url, headers=headers, json=payload, timeout=timeout or _timeouts())
+    except requests.exceptions.Timeout as exc:
+        raise ProviderError("timeout") from exc
+    except requests.exceptions.ConnectionError as exc:
+        raise ProviderError("connection error") from exc
+    except requests.exceptions.RequestException as exc:
+        raise ProviderError(type(exc).__name__) from exc
 
-    response = requests.post(base_url, headers=headers, json=payload, timeout=15)
-    response.raise_for_status()
-    return response.json()
+    if resp.status_code >= 400:
+        raise ProviderError(f"HTTP {resp.status_code}", resp.status_code, _retry_after_seconds(resp))
+    try:
+        return resp.json()
+    except ValueError as exc:
+        raise ProviderError("invalid JSON from provider", resp.status_code) from exc
 
 
-def _retry_with_backoff(fn, max_retries: int = 3, base_delay: float = 2.0):
+def _extract_content(result: Any) -> str:
+    try:
+        content = result["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        raise ProviderError("unexpected response shape") from None
+    if isinstance(content, list):  # some providers return content parts
+        content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
+    if not isinstance(content, str) or not content.strip():
+        raise ProviderError("empty completion")
+    return content
+
+
+def _retry_with_backoff(
+    fn, max_retries: int | None = None, base_delay: float = 1.0, deadline: float | None = None
+):
     """
-    Exponential-backoff wrapper.  Retries on 429 (rate-limit) and 5xx
-    server errors.  Returns the first successful result or raises the
-    last exception.
+    Run ``fn`` with exponential backoff (plus jitter) on retryable failures:
+    429, 5xx, connection errors and timeouts. Honors Retry-After (capped) and
+    never sleeps past ``deadline`` (a time.monotonic() value).
     """
-    last_exc = None
-    for attempt in range(max_retries):
+    retries = _max_retries() if max_retries is None else max_retries
+    for attempt in range(retries + 1):
         try:
             return fn()
-        except requests.exceptions.HTTPError as e:
-            last_exc = e
-            status = e.response.status_code if e.response is not None else 0
-            if status in (429, 500, 502, 503, 504):
-                wait = base_delay * (2 ** attempt)
-                time.sleep(wait)
-                continue
-            raise  # non-retryable HTTP error
-        except requests.exceptions.ConnectionError as e:
-            last_exc = e
-            wait = base_delay * (2 ** attempt)
+        except ProviderError as exc:
+            retryable = exc.status == 0 or exc.status in RETRYABLE_STATUS
+            if not retryable or attempt >= retries:
+                raise
+            wait = exc.retry_after if exc.retry_after is not None else base_delay * (2**attempt)
+            wait = min(wait, 10.0) + random.uniform(0, 0.25)
+            if deadline is not None and time.monotonic() + wait >= deadline:
+                raise
             time.sleep(wait)
-            continue
-    raise last_exc  # type: ignore
+    raise ProviderError("retries exhausted")  # pragma: no cover
 
 
-# ─────────────────────────────────────────────────────────────
-# HIGH-LEVEL ROUTING FUNCTIONS
-# ─────────────────────────────────────────────────────────────
+def _complete(
+    provider_id: str,
+    messages: list[dict],
+    temperature: float,
+    *,
+    model: str | None = None,
+    json_mode: bool = False,
+    extra_headers: dict | None = None,
+    deadline: float | None = None,
+) -> str:
+    cfg = PROVIDERS[provider_id]
+    key = get_api_key(provider_id)
+    if not key:
+        raise ProviderError("not configured")
+    use_json = bool(json_mode and cfg.get("json_mode", False))
 
-def route_text(prompt: str, system_prompt: str = "", temperature: float = 0.3) -> str:
-    """
-    ✦ FAST TEXT ROUTE
-    Primary   → Groq (llama-3.3-70b-versatile)
-    Fallback  → DeepSeek (deepseek-chat)
+    def attempt(json_flag: bool) -> str:
+        result = _retry_with_backoff(
+            lambda: _call_openai_compatible(
+                cfg["base_url"],
+                key,
+                model or cfg["model"],
+                messages,
+                cfg["max_tokens"],
+                temperature,
+                extra_headers,
+                json_flag,
+            ),
+            deadline=deadline,
+        )
+        return _extract_content(result)
 
-    Used by: credibility.py, fact_check.py, context.py (text reasoning),
-             heatmap.py (grid scoring)
-    """
+    try:
+        return attempt(use_json)
+    except ProviderError as exc:
+        # Some models reject response_format; retry once in plain mode.
+        if use_json and exc.status in (400, 422):
+            return attempt(False)
+        raise
+
+
+def _text_messages(prompt: str, system_prompt: str) -> list[dict]:
     messages = []
     if system_prompt:
         messages.append({"role": "system", "content": system_prompt})
     messages.append({"role": "user", "content": prompt})
+    return messages
 
-    # ── Try Groq first (fastest inference) ──────────────────
-    groq_key = get_api_key("groq")
-    if groq_key:
+
+def _route_chain(
+    chain: list[str], messages: list[dict], temperature: float, json_mode: bool, error_text: str
+) -> str:
+    deadline = time.monotonic() + _env_float("LLM_ROUTE_DEADLINE_SECONDS", 75.0)
+    configured = [p for p in chain if get_api_key(p)]
+    for idx, pid in enumerate(configured):
         try:
-            cfg = PROVIDERS["groq"]
-            result = _retry_with_backoff(
-                lambda: _call_openai_compatible(
-                    cfg["base_url"], groq_key, cfg["model"],
-                    messages, cfg["max_tokens"], temperature,
-                )
-            )
-            return result["choices"][0]["message"]["content"]
-        except Exception as e:
-            # Log failure; fall through to DeepSeek
-            _log_fallback("groq", "deepseek", str(e))
+            return _complete(pid, messages, temperature, json_mode=json_mode, deadline=deadline)
+        except ProviderError as exc:
+            nxt = configured[idx + 1] if idx + 1 < len(configured) else "none"
+            _log_fallback(pid, nxt, exc.reason)
+        if time.monotonic() >= deadline:
+            break
+    return error_text
 
-    # ── Fallback: DeepSeek ──────────────────────────────────
-    ds_key = get_api_key("deepseek")
-    if ds_key:
-        try:
-            cfg = PROVIDERS["deepseek"]
-            result = _retry_with_backoff(
-                lambda: _call_openai_compatible(
-                    cfg["base_url"], ds_key, cfg["model"],
-                    messages, cfg["max_tokens"], temperature,
-                )
-            )
-            return result["choices"][0]["message"]["content"]
-        except Exception as e:
-            _log_fallback("deepseek", "none", str(e))
 
-    return "[ERROR] No text LLM provider available. Please set GROQ_API_KEY or DEEPSEEK_API_KEY."
+# ─────────────────────────────────────────────────────────────
+# Routing functions
+# ─────────────────────────────────────────────────────────────
+
+
+def route_text(
+    prompt: str, system_prompt: str = "", temperature: float = 0.3, json_mode: bool = False
+) -> str:
+    """Fast text route: Groq first, DeepSeek as fallback."""
+    return _route_chain(
+        ["groq", "deepseek"],
+        _text_messages(prompt, system_prompt),
+        temperature,
+        json_mode,
+        "[ERROR] No text LLM provider available. Please set GROQ_API_KEY or DEEPSEEK_API_KEY.",
+    )
+
+
+def route_reasoning(prompt: str, system_prompt: str = "", json_mode: bool = False) -> str:
+    """Reasoning route: DeepSeek first, Groq as fallback."""
+    return _route_chain(
+        ["deepseek", "groq"],
+        _text_messages(prompt, system_prompt),
+        0.2,
+        json_mode,
+        "[ERROR] No reasoning LLM provider available. Please set DEEPSEEK_API_KEY or GROQ_API_KEY.",
+    )
+
+
+def _guess_mime_from_b64(image_b64: str) -> str:
+    prefix = image_b64[:12]
+    if prefix.startswith("iVBOR"):
+        return "image/png"
+    if prefix.startswith("R0lG"):
+        return "image/gif"
+    if prefix.startswith("UklGR"):
+        return "image/webp"
+    return "image/jpeg"
 
 
 def route_vision(
@@ -205,197 +361,155 @@ def route_vision(
     image_b64: str,
     system_prompt: str = "",
     temperature: float = 0.3,
+    mime_type: str | None = None,
 ) -> str:
-    """
-    ✦ VISION ROUTE
-    Primary   → OpenRouter (llama-3.2-11b-vision-instruct:free)
-    Fallback  → OpenRouter (qwen2.5-vl-7b-instruct:free)
-
-    Used by: context.py, heatmap.py
-    """
-    messages = []
-    if system_prompt:
-        messages.append({"role": "system", "content": system_prompt})
-    messages.append({
-        "role": "user",
-        "content": [
-            {"type": "text", "text": prompt},
-            {
-                "type": "image_url",
-                "image_url": {
-                    "url": f"data:image/jpeg;base64,{image_b64}",
-                },
-            },
-        ],
-    })
-
-    or_key = get_api_key("openrouter")
-    if not or_key:
+    """Vision route: OpenRouter primary vision model, then the fallback vision model."""
+    if not get_api_key("openrouter"):
         return "[ERROR] No Vision LLM provider available. Please set OPENROUTER_API_KEY."
 
+    mime = mime_type or _guess_mime_from_b64(image_b64)
+    messages: list[dict] = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append(
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{image_b64}"}},
+            ],
+        }
+    )
     cfg = PROVIDERS["openrouter"]
-    extra_headers = {
-        "HTTP-Referer": "https://menacraft-trustcheck.app",
-        "X-Title": "MenaCraft TrustCheck",
-    }
+    extra_headers = {"HTTP-Referer": OPENROUTER_REFERER, "X-Title": "TrustCheck"}
+    deadline = time.monotonic() + _env_float("LLM_ROUTE_DEADLINE_SECONDS", 75.0)
 
-    # ── Try primary vision model ─────────────────────────────
-    try:
-        result = _retry_with_backoff(
-            lambda: _call_openai_compatible(
-                cfg["base_url"], or_key, cfg["model"],
-                messages, cfg["max_tokens"], temperature, extra_headers,
+    models = [cfg["model"]]
+    if cfg.get("fallback_model") and cfg["fallback_model"] != cfg["model"]:
+        models.append(cfg["fallback_model"])
+    for idx, model in enumerate(models):
+        try:
+            return _complete(
+                "openrouter",
+                messages,
+                temperature,
+                model=model,
+                extra_headers=extra_headers,
+                deadline=deadline,
             )
-        )
-        return result["choices"][0]["message"]["content"]
-    except Exception as e:
-        _log_fallback("openrouter-primary", "openrouter-fallback", str(e))
-
-    # ── Fallback vision model ────────────────────────────────
-    try:
-        result = _retry_with_backoff(
-            lambda: _call_openai_compatible(
-                cfg["base_url"], or_key, cfg["fallback_model"],
-                messages, cfg["max_tokens"], temperature, extra_headers,
-            )
-        )
-        return result["choices"][0]["message"]["content"]
-    except Exception as e:
-        _log_fallback("openrouter-fallback", "none", str(e))
-
+        except ProviderError as exc:
+            nxt = models[idx + 1] if idx + 1 < len(models) else "none"
+            _log_fallback(f"openrouter:{model}", nxt, exc.reason)
+        if time.monotonic() >= deadline:
+            break
     return "[ERROR] All vision models failed. Please try again later."
 
 
-def route_reasoning(prompt: str, system_prompt: str = "") -> str:
-    """
-    ✦ DEEP REASONING ROUTE
-    Primary   → DeepSeek (deepseek-chat)  — optimised for chain-of-thought
-    Fallback  → Groq (llama-3.3-70b)
-
-    Used by: credibility.py (complex source analysis), fact_check.py (claim eval)
-    """
-    messages = []
-    if system_prompt:
-        messages.append({"role": "system", "content": system_prompt})
-    messages.append({"role": "user", "content": prompt})
-
-    # ── Try DeepSeek first (best for reasoning) ─────────────
-    ds_key = get_api_key("deepseek")
-    if ds_key:
-        try:
-            cfg = PROVIDERS["deepseek"]
-            result = _retry_with_backoff(
-                lambda: _call_openai_compatible(
-                    cfg["base_url"], ds_key, cfg["model"],
-                    messages, cfg["max_tokens"], 0.2,
-                )
-            )
-            return result["choices"][0]["message"]["content"]
-        except Exception as e:
-            _log_fallback("deepseek", "groq", str(e))
-
-    # ── Fallback: Groq ──────────────────────────────────────
-    groq_key = get_api_key("groq")
-    if groq_key:
-        try:
-            cfg = PROVIDERS["groq"]
-            result = _retry_with_backoff(
-                lambda: _call_openai_compatible(
-                    cfg["base_url"], groq_key, cfg["model"],
-                    messages, cfg["max_tokens"], 0.2,
-                )
-            )
-            return result["choices"][0]["message"]["content"]
-        except Exception as e:
-            _log_fallback("groq", "none", str(e))
-
-    return "[ERROR] No reasoning LLM provider available. Please set DEEPSEEK_API_KEY or GROQ_API_KEY."
-
-
 # ─────────────────────────────────────────────────────────────
-# HUGGING FACE INFERENCE HELPER
+# Hugging Face inference helper
 # ─────────────────────────────────────────────────────────────
 
-def call_huggingface(
-    model_id: str,
-    image_bytes: bytes,
-    task: str = "image-classification",
-) -> Any:
-    """
-    Calls the Hugging Face Inference API for image-based tasks
-    (e.g., AI-generated image detection).
 
-    Handles 503 "model loading" responses by waiting and retrying.
-    Returns the parsed JSON response or an error string.
+def call_huggingface(model_id: str, image_bytes: bytes, task: str = "image-classification") -> Any:
+    """
+    Call the Hugging Face inference API for an image task.
+
+    Waits (bounded) while the model is loading. Returns parsed JSON or an
+    "[ERROR] ..." string.
     """
     hf_key = get_api_key("huggingface")
     if not hf_key:
         return "[ERROR] HuggingFace API key not set. Please set HF_API_KEY."
-
     url = f"{PROVIDERS['huggingface']['base_url']}{model_id}"
     headers = {"Authorization": f"Bearer {hf_key}"}
-
-    # Custom retry loop for HF (handles 503 model-loading specially)
-    max_retries = 4
-    for attempt in range(max_retries):
+    deadline = time.monotonic() + 90.0
+    for attempt in range(4):
         try:
-            response = requests.post(url, headers=headers, data=image_bytes, timeout=90)
-
-            # Model is loading — HF returns 503 with estimated_time
-            if response.status_code == 503:
-                try:
-                    body = response.json()
-                    wait_time = min(body.get("estimated_time", 20), 30)
-                except Exception:
-                    wait_time = 15
-                logger.info(f"HF model {model_id} is loading, waiting {wait_time:.0f}s (attempt {attempt+1})")
-                time.sleep(wait_time)
-                continue
-
-            response.raise_for_status()
-            return response.json()
-
-        except requests.exceptions.HTTPError as e:
-            status = e.response.status_code if e.response is not None else 0
-            if status in (429, 500, 502, 504):
-                time.sleep(3 * (attempt + 1))
-                continue
-            return f"[ERROR] HuggingFace API error (HTTP {status}): {str(e)[:200]}"
-        except requests.exceptions.ConnectionError:
+            resp = get_session().post(url, headers=headers, data=image_bytes, timeout=(5.0, 60.0))
+        except requests.exceptions.RequestException:
+            if time.monotonic() + 3 >= deadline:
+                break
             time.sleep(3)
             continue
-        except Exception as e:
-            return f"[ERROR] HuggingFace API call failed: {str(e)[:200]}"
-
-    return f"[ERROR] HuggingFace model {model_id} did not respond after {max_retries} attempts."
+        if resp.status_code == 503:
+            try:
+                wait_time = float(resp.json().get("estimated_time", 15))
+            except Exception:
+                wait_time = 15.0
+            wait_time = max(1.0, min(wait_time, 30.0))
+            if time.monotonic() + wait_time >= deadline:
+                break
+            logger.info(
+                "HF model %s is loading, waiting %.0fs (attempt %d)", model_id, wait_time, attempt + 1
+            )
+            time.sleep(wait_time)
+            continue
+        if resp.status_code in (429, 500, 502, 504):
+            time.sleep(min(3 * (attempt + 1), max(0.0, deadline - time.monotonic())))
+            continue
+        if resp.status_code >= 400:
+            return f"[ERROR] HuggingFace API error (HTTP {resp.status_code})"
+        try:
+            return resp.json()
+        except ValueError:
+            return "[ERROR] HuggingFace returned invalid JSON"
+    return f"[ERROR] HuggingFace model {model_id} did not respond in time."
 
 
 # ─────────────────────────────────────────────────────────────
-# IMAGE ENCODING UTILITY
+# Image helpers
 # ─────────────────────────────────────────────────────────────
+
 
 def encode_image_to_base64(image_bytes: bytes) -> str:
-    """Encode raw image bytes to a base64 string for vision model APIs."""
-    return base64.b64encode(image_bytes).decode("utf-8")
+    """Encode raw image bytes to base64 for vision APIs."""
+    return base64.b64encode(image_bytes).decode("ascii")
+
+
+def prepare_image_for_vision(image_bytes: bytes, max_side: int = 1536, quality: int = 90) -> tuple[str, str]:
+    """
+    Downscale a large image before sending it to a vision model.
+
+    Vision models resize inputs internally, so sending a 20 MP original only
+    costs bandwidth and latency. Small images are passed through untouched.
+    Returns (base64, mime_type).
+    """
+    try:
+        from PIL import Image, ImageOps
+
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            fmt = (img.format or "").upper()
+            small = max(img.size) <= max_side and len(image_bytes) <= 4 * 1024 * 1024
+            if small and fmt in ("JPEG", "PNG", "WEBP", "GIF"):
+                return encode_image_to_base64(image_bytes), Image.MIME.get(fmt, "image/jpeg")
+            work: Image.Image = ImageOps.exif_transpose(img)
+            work.thumbnail((max_side, max_side))
+            if work.mode not in ("RGB", "L"):
+                work = work.convert("RGB")
+            buf = io.BytesIO()
+            work.save(buf, format="JPEG", quality=quality, optimize=True)
+            return encode_image_to_base64(buf.getvalue()), "image/jpeg"
+    except Exception:
+        return encode_image_to_base64(image_bytes), "image/jpeg"
 
 
 # ─────────────────────────────────────────────────────────────
-# INTERNAL LOGGING
+# Fallback log (exposed on /status, so messages stay short and generic)
 # ─────────────────────────────────────────────────────────────
 
-# In-memory log buffer for the /status endpoint
-_fallback_logs: List[str] = []
+_fallback_logs: collections.deque[str] = collections.deque(maxlen=100)
+_fallback_lock = threading.Lock()
 
-def _log_fallback(from_provider: str, to_provider: str, error: str):
-    """Log provider fallback events to Python logger + in-memory buffer."""
-    msg = f"[{from_provider}] failed -> falling back to [{to_provider}]: {error[:200]}"
+
+def _log_fallback(from_provider: str, to_provider: str, reason: str) -> None:
+    reason = (reason or "error")[:80]
+    stamp = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    msg = f"{stamp} [{from_provider}] failed ({reason}) -> [{to_provider}]"
     logger.warning(msg)
-    _fallback_logs.append(msg)
-    # Keep the buffer bounded
-    if len(_fallback_logs) > 100:
-        _fallback_logs.pop(0)
+    with _fallback_lock:
+        _fallback_logs.append(msg)
 
 
-def get_fallback_logs() -> List[str]:
-    """Return recent fallback log entries."""
-    return list(_fallback_logs)
+def get_fallback_logs() -> list[str]:
+    with _fallback_lock:
+        return list(_fallback_logs)

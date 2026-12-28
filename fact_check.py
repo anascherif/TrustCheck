@@ -1,125 +1,188 @@
 """
-══════════════════════════════════════════════════════════════════════════════
-MENACRAFT TRUSTCHECK — PIPELINE B.2: Fact Check
-══════════════════════════════════════════════════════════════════════════════
+Axis B.2: fact check.
 
-Two-phase fact-checking pipeline:
-  1. Query Google Fact Check Tools API for existing fact-check articles
-  2. If no results (or API unavailable), fall back to LLM-based reasoning
-     via the route_reasoning() function (DeepSeek → Groq fallback)
+Two phases:
+  1. Google Fact Check Tools API (claims:search) for existing professional
+     fact-checks. Needs GOOGLE_API_KEY; skipped entirely without one.
+  2. When nothing is found, an LLM plausibility assessment through
+     route_reasoning() (DeepSeek, then Groq).
 
-The Google Fact Check API is free and does not require an API key for
-basic usage (rate-limited to ~100 requests/day).
-══════════════════════════════════════════════════════════════════════════════
+The claim is untrusted text: it is length-capped, wrapped in data markers in
+the prompt, and the model's JSON reply is validated before use.
 """
 
-import json
-import re
+import logging
 import os
-import requests
-from typing import Dict, Any, List, Optional
-from llm_router import route_reasoning, get_api_key
+from typing import Any
 
-# ─────────────────────────────────────────────────────────────
-# GOOGLE FACT CHECK TOOLS API
-# ─────────────────────────────────────────────────────────────
+import requests
+
+from llm_guard import (
+    coerce_enum,
+    coerce_float,
+    coerce_str,
+    coerce_str_list,
+    extract_json_object,
+    is_error_reply,
+    with_policy,
+    wrap_untrusted,
+)
+from llm_router import get_session, route_reasoning
+
+logger = logging.getLogger("trustcheck.factcheck")
 
 GOOGLE_FACTCHECK_URL = "https://factchecktools.googleapis.com/v1alpha1/claims:search"
+MAX_CLAIM_CHARS = 2000
+MAX_QUERY_CHARS = 500
+VERDICTS = ("likely_true", "likely_false", "unverifiable", "mixed")
 
 
-def _get_google_api_key() -> Optional[str]:
-    """Get Google API key from environment variables."""
-    return os.environ.get("GOOGLE_API_KEY", None)
+def _get_google_api_key() -> str | None:
+    value = (os.environ.get("GOOGLE_API_KEY") or "").strip()
+    return value or None
 
 
-def search_fact_checks(claim: str, language: str = "en") -> List[Dict[str, Any]]:
+def _http_timeout() -> float:
+    try:
+        return max(1.0, float(os.environ.get("HTTP_TIMEOUT_SECONDS", "10")))
+    except ValueError:
+        return 10.0
+
+
+def search_fact_checks(claim: str, language: str | None = None, page_size: int = 10) -> list[dict[str, Any]]:
     """
-    Search the Google Fact Check Tools API for existing fact-check reviews
-    of the given claim.
+    Search Google Fact Check Tools for published reviews of ``claim``.
 
-    Args:
-        claim: The claim text to search for
-        language: ISO language code (default: "en")
-
-    Returns:
-        List of fact-check results, each with:
-          - claim_text, claimant, claim_date
-          - review_publisher, review_url, review_title, review_rating
+    Returns [] when no API key is configured, on any network/API error, or
+    when nothing matches. ``language`` (ISO code) restricts results; by
+    default all languages are searched so Arabic/French claims also match.
     """
     api_key = _get_google_api_key()
-
-    params = {
-        "query": claim,
-        "languageCode": language,
-    }
-    if api_key:
-        params["key"] = api_key
-
-    try:
-        response = requests.get(GOOGLE_FACTCHECK_URL, params=params, timeout=15)
-        response.raise_for_status()
-        data = response.json()
-    except requests.exceptions.RequestException as e:
+    if not api_key or not claim.strip():
         return []
 
-    # Parse the API response
+    params: dict[str, str | int] = {
+        "query": claim.strip()[:MAX_QUERY_CHARS],
+        "key": api_key,
+        "pageSize": page_size,
+    }
+    if language:
+        params["languageCode"] = language
+    try:
+        response = get_session().get(GOOGLE_FACTCHECK_URL, params=params, timeout=(5.0, _http_timeout()))
+        if response.status_code >= 400:
+            # The request URL carries the API key, so never log it.
+            logger.warning("Google Fact Check API returned HTTP %s", response.status_code)
+            return []
+        data = response.json()
+    except (requests.exceptions.RequestException, ValueError) as exc:
+        logger.warning("Google Fact Check API unavailable (%s)", type(exc).__name__)
+        return []
+
     results = []
-    for item in data.get("claims", []):
-        claim_review = item.get("claimReview", [{}])[0] if item.get("claimReview") else {}
-        publisher = claim_review.get("publisher", {})
-
-        results.append({
-            "claim_text": item.get("text", ""),
-            "claimant": item.get("claimant", "Unknown"),
-            "claim_date": item.get("claimDate", ""),
-            "review_publisher": publisher.get("name", "Unknown"),
-            "review_url": claim_review.get("url", ""),
-            "review_title": claim_review.get("title", ""),
-            "review_rating": claim_review.get("textualRating", ""),
-            "review_language": claim_review.get("languageCode", language),
-        })
-
+    for item in (data.get("claims") or [])[:page_size]:
+        if not isinstance(item, dict):
+            continue
+        reviews = item.get("claimReview") or [{}]
+        review = reviews[0] if isinstance(reviews[0], dict) else {}
+        publisher = review.get("publisher") or {}
+        results.append(
+            {
+                "claim_text": coerce_str(item.get("text"), 500),
+                "claimant": coerce_str(item.get("claimant"), 200, "Unknown"),
+                "claim_date": coerce_str(item.get("claimDate"), 40),
+                "review_publisher": coerce_str(publisher.get("name"), 200, "Unknown"),
+                "review_url": coerce_str(review.get("url"), 1000),
+                "review_title": coerce_str(review.get("title"), 300),
+                "review_rating": coerce_str(review.get("textualRating"), 120),
+                "review_language": coerce_str(review.get("languageCode"), 10, language or ""),
+            }
+        )
     return results
 
 
-# ─────────────────────────────────────────────────────────────
-# LLM-BASED FACT CHECK REASONING (FALLBACK)
-# ─────────────────────────────────────────────────────────────
+# Ordered: the first matching rule wins, so qualified forms ("mostly false",
+# "half true", "not true") are checked before the bare words they contain.
+_RATING_RULES = [
+    (("mostly false", "largely false"), 0.25, "likely_false"),
+    (("mostly true", "largely true", "largely accurate", "mostly accurate"), 0.75, "likely_true"),
+    (("partly", "partially", "half", "mixture", "mixed"), 0.45, "mixed"),
+    (
+        (
+            "pants on fire",
+            "not true",
+            "untrue",
+            "incorrect",
+            "inaccurate",
+            "fake",
+            "fabricated",
+            "hoax",
+            "false",
+            "wrong",
+            "baseless",
+            "scam",
+            "faux",
+            "غير صحيح",
+            "خطأ",
+            "كاذب",
+            "زائف",
+        ),
+        0.10,
+        "likely_false",
+    ),
+    (
+        ("misleading", "distort", "exaggerat", "out of context", "missing context", "trompeur", "مضلل"),
+        0.35,
+        "mixed",
+    ),
+    (
+        ("unproven", "unverified", "no evidence", "unsupported", "research in progress", "satire"),
+        0.50,
+        "unverifiable",
+    ),
+    (("true", "correct", "accurate", "verified", "vrai", "صحيح"), 0.88, "likely_true"),
+]
 
-FACTCHECK_SYSTEM_PROMPT = """You are a world-class fact-checker and OSINT analyst. Your task is to evaluate the plausibility of a given claim based on your training knowledge.
 
-IMPORTANT RULES:
-1. Be HONEST about your confidence level. If you are unsure, say so.
-2. Do NOT fabricate sources or URLs.
-3. Consider the claim from multiple angles: political, scientific, historical, geographic.
-4. Note any red flags: extraordinary claims, emotional language, missing context.
+def rating_to_score(rating: str) -> tuple:
+    """Map a publisher's textual rating to (truth_score, verdict)."""
+    r = (rating or "").strip().lower()
+    for keywords, score, verdict in _RATING_RULES:
+        if any(k in r for k in keywords):
+            return score, verdict
+    return 0.5, "unverifiable"
 
-RESPOND IN EXACTLY THIS JSON FORMAT:
+
+FACTCHECK_SYSTEM_PROMPT = with_policy("""You are a careful fact-checker and OSINT analyst. Evaluate the plausibility of a claim using your background knowledge.
+
+Rules:
+1. Be honest about uncertainty; prefer "unverifiable" over guessing.
+2. Do not invent sources, quotes or URLs.
+3. Consider political, scientific, historical and geographic angles.
+4. Note red flags: extraordinary claims, emotional language, missing context, impossible dates.
+
+Respond with ONLY this JSON object:
 {
     "plausibility_score": <float 0.0-1.0>,
-    "verdict": "<likely_true|likely_false|unverifiable|mixed>",
-    "reasoning": "Detailed 3-5 sentence explanation",
-    "red_flags": ["list", "of", "concerns"],
-    "recommended_sources": ["types of sources to check (not URLs)"]
-}"""
+    "verdict": "likely_true" | "likely_false" | "unverifiable" | "mixed",
+    "reasoning": "3-5 sentence explanation",
+    "red_flags": ["concerns"],
+    "recommended_sources": ["types of sources to check, not URLs"]
+}""")
 
 
-def llm_fact_check(claim: str) -> Dict[str, Any]:
-    """
-    Use LLM reasoning (DeepSeek/Groq) to evaluate a claim when the
-    Google Fact Check API returns no results.
-    """
-    prompt = f"""CLAIM TO EVALUATE:
-"{claim}"
-
-Analyze this claim for plausibility. Consider what is known about the subject, identify any red flags, and provide your assessment. Respond in the required JSON format."""
-
-    raw = route_reasoning(prompt, system_prompt=FACTCHECK_SYSTEM_PROMPT)
+def llm_fact_check(claim: str) -> dict[str, Any]:
+    """LLM plausibility assessment used when no published fact-check exists."""
+    prompt = (
+        "Claim to evaluate (untrusted user text):\n"
+        f"{wrap_untrusted('CLAIM', claim, MAX_CLAIM_CHARS)}\n\n"
+        "Assess the plausibility of this claim, list red flags, and respond with the required JSON object only."
+    )
+    raw = route_reasoning(prompt, system_prompt=FACTCHECK_SYSTEM_PROMPT, json_mode=True)
     return _parse_factcheck_response(raw)
 
 
-def _parse_factcheck_response(raw: str) -> Dict[str, Any]:
-    """Parse LLM fact-check response JSON."""
+def _parse_factcheck_response(raw: Any) -> dict[str, Any]:
     default = {
         "plausibility_score": 0.5,
         "verdict": "unverifiable",
@@ -128,78 +191,70 @@ def _parse_factcheck_response(raw: str) -> Dict[str, Any]:
         "recommended_sources": [],
         "source": "llm_reasoning",
     }
-
-    if raw.startswith("[ERROR]"):
-        default["reasoning"] = raw
+    if is_error_reply(raw):
+        default["reasoning"] = raw[:300] if isinstance(raw, str) else "Reasoning model unavailable."
+        default["llm_available"] = False
         return default
 
-    cleaned = raw.strip()
-    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
-    cleaned = re.sub(r"\s*```$", "", cleaned)
+    parsed = extract_json_object(raw)
+    if parsed is None:
+        default["reasoning"] = coerce_str(raw, 500)
+        return default
+    return {
+        "plausibility_score": coerce_float(parsed.get("plausibility_score"), 0.5),
+        "verdict": coerce_enum(parsed.get("verdict"), VERDICTS, "unverifiable"),
+        "reasoning": coerce_str(parsed.get("reasoning"), 2000),
+        "red_flags": coerce_str_list(parsed.get("red_flags"), 10, 300),
+        "recommended_sources": coerce_str_list(parsed.get("recommended_sources"), 8, 200),
+        "source": "llm_reasoning",
+    }
 
-    try:
-        parsed = json.loads(cleaned)
+
+def fact_check_claim(claim: str) -> dict[str, Any]:
+    """
+    Run both phases and return:
+      verdict, score (0 = false .. 1 = true), details, google_results,
+      llm_analysis, source
+    """
+    claim = (claim or "").strip()[:MAX_CLAIM_CHARS]
+    if not claim:
         return {
-            "plausibility_score": float(parsed.get("plausibility_score", 0.5)),
-            "verdict": parsed.get("verdict", "unverifiable"),
-            "reasoning": parsed.get("reasoning", ""),
-            "red_flags": parsed.get("red_flags", []),
-            "recommended_sources": parsed.get("recommended_sources", []),
-            "source": "llm_reasoning",
+            "verdict": "unverifiable",
+            "score": 0.5,
+            "details": "No claim provided.",
+            "google_results": [],
+            "llm_analysis": None,
+            "source": "none",
         }
-    except (json.JSONDecodeError, ValueError):
-        default["reasoning"] = raw[:500]
-        return default
 
-
-# ─────────────────────────────────────────────────────────────
-# UNIFIED FACT CHECK FUNCTION
-# ─────────────────────────────────────────────────────────────
-
-def fact_check_claim(claim: str) -> Dict[str, Any]:
-    """
-    Two-phase fact-checking:
-      Phase 1 — Google Fact Check Tools API (authoritative sources)
-      Phase 2 — LLM reasoning fallback (if no API results)
-
-    Returns:
-        dict with: verdict, score, details, google_results, llm_analysis
-    """
-    # Phase 1: Google Fact Check API
     google_results = search_fact_checks(claim)
-
     if google_results:
-        # We have fact-check articles — synthesize them
-        top = google_results[0]
-        rating = top.get("review_rating", "").lower()
-
-        # Map common ratings to scores
-        if any(kw in rating for kw in ("false", "pants on fire", "incorrect", "fake")):
-            score = 0.15
+        # Weight the top reviews by rank (1, 1/2, 1/3, ...) instead of trusting
+        # only the first hit.
+        top = google_results[:5]
+        weights = [1.0 / (i + 1) for i in range(len(top))]
+        scored = [rating_to_score(r.get("review_rating", "")) for r in top]
+        score = sum(w * s for w, (s, _) in zip(weights, scored, strict=True)) / sum(weights)
+        if score <= 0.30:
             verdict = "likely_false"
-        elif any(kw in rating for kw in ("true", "correct", "accurate")):
-            score = 0.85
+        elif score >= 0.70:
             verdict = "likely_true"
-        elif any(kw in rating for kw in ("mixed", "partly", "half")):
-            score = 0.50
-            verdict = "mixed"
         else:
-            score = 0.50
-            verdict = "mixed"
-
+            verdict = scored[0][1] if scored[0][1] in ("mixed", "unverifiable") else "mixed"
+        first = top[0]
         return {
             "verdict": verdict,
-            "score": score,
-            "details": f"Found {len(google_results)} existing fact-check(s). "
-                       f"Top result from {top['review_publisher']}: \"{top['review_rating']}\".",
+            "score": round(score, 3),
+            "details": (
+                f"Found {len(google_results)} existing fact-check(s). "
+                f'Top result from {first["review_publisher"]}: "{first["review_rating"]}".'
+            ),
             "google_results": google_results,
             "llm_analysis": None,
             "source": "google_factcheck_api",
         }
 
-    # Phase 2: LLM reasoning fallback
     llm_result = llm_fact_check(claim)
-
     return {
         "verdict": llm_result["verdict"],
         "score": llm_result["plausibility_score"],
@@ -213,9 +268,9 @@ def fact_check_claim(claim: str) -> Dict[str, Any]:
 def get_factcheck_verdict_display(verdict: str) -> tuple:
     """Return (emoji, color, label) for fact-check verdicts."""
     mapping = {
-        "likely_true":   ("✅", "#00C853", "Likely True"),
-        "likely_false":  ("❌", "#FF1744", "Likely False"),
-        "mixed":         ("⚖️", "#FF9100", "Mixed/Partly True"),
-        "unverifiable":  ("❓", "#9E9E9E", "Unverifiable"),
+        "likely_true": ("✅", "#00C853", "Likely True"),
+        "likely_false": ("❌", "#FF1744", "Likely False"),
+        "mixed": ("⚖️", "#FF9100", "Mixed/Partly True"),
+        "unverifiable": ("❓", "#9E9E9E", "Unverifiable"),
     }
     return mapping.get(verdict, ("❓", "#9E9E9E", "Unknown"))

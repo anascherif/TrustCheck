@@ -1,207 +1,274 @@
 """
-══════════════════════════════════════════════════════════════════════════════
-MENACRAFT TRUSTCHECK — PDF Certificate Generator
-══════════════════════════════════════════════════════════════════════════════
+PDF verification certificate (fpdf2).
 
-Uses fpdf2 to generate a professional, downloadable PDF verification report.
-Includes SHA-256 hash, QR code, and full results from all 3 analysis axes.
-══════════════════════════════════════════════════════════════════════════════
+Includes the file identity (SHA-256), a QR code, the overall verdict and the
+per-axis results. All text that can come from users or models is normalised
+to the Latin-1 range supported by the built-in PDF fonts and length-capped,
+so arbitrary Unicode (Arabic, emoji, smart quotes) can never crash rendering.
 """
 
-import io
-import os
-import hashlib
 import datetime
-from typing import Dict, Any, Optional
+import logging
+import unicodedata
+from typing import Any
 
-from fpdf import FPDF, Align
 import qrcode
-from PIL import Image
-import tempfile
+from fpdf import FPDF
+from fpdf.enums import XPos, YPos
+
+logger = logging.getLogger("trustcheck.certificate")
+
+ACCENT = (0, 200, 83)
+AMBER = (255, 145, 0)
+PURPLE = (156, 39, 176)
+BLUE = (33, 150, 243)
+RED = (255, 23, 68)
+
+_REPLACEMENTS = {
+    "\u2018": "'",
+    "\u2019": "'",
+    "\u201a": "'",
+    "\u201c": '"',
+    "\u201d": '"',
+    "\u201e": '"',
+    "\u2013": "-",
+    "\u2014": "-",
+    "\u2212": "-",
+    "\u2026": "...",
+    "\u2022": "*",
+    "\u00a0": " ",
+    "\u2192": "->",
+    "\u2190": "<-",
+    "\u2264": "<=",
+    "\u2265": ">=",
+    "\u00d7": "x",
+}
+
+
+def pdf_text(value: Any, max_chars: int = 600) -> str:
+    """Render-safe text for the core PDF fonts (Latin-1), length-capped."""
+    if value is None:
+        return ""
+    text = str(value)
+    if len(text) > max_chars:
+        text = text[:max_chars].rstrip() + "..."
+    for src, dst in _REPLACEMENTS.items():
+        text = text.replace(src, dst)
+    out = []
+    for ch in text:
+        if ch in "\n\t" or (ch >= " " and ord(ch) < 256 and ch != "\x7f"):
+            out.append(ch)
+            continue
+        decomposed = unicodedata.normalize("NFKD", ch)
+        ascii_part = "".join(c for c in decomposed if ord(c) < 128 and c.isprintable())
+        out.append(ascii_part if ascii_part else "?")
+    return "".join(out)
+
+
+def _label(value: Any, default: str = "N/A") -> str:
+    if not value:
+        return default
+    return pdf_text(str(value).replace("_", " ").title(), 80)
+
+
+def _pct(value: Any) -> str:
+    try:
+        return f"{float(value):.1%}"
+    except (TypeError, ValueError):
+        return "N/A"
 
 
 class TrustCheckCertificate(FPDF):
-    """Custom FPDF subclass with branded header/footer."""
+    """FPDF subclass with a branded header and footer."""
+
+    generated_at = ""
 
     def header(self):
         self.set_fill_color(14, 17, 23)
         self.rect(0, 0, 210, 25, "F")
+        self.set_xy(10, 6)
         self.set_font("Helvetica", "B", 16)
-        self.set_text_color(0, 200, 83)
-        self.cell(0, 12, "MENACRAFT TRUSTCHECK", ln=False, align="L")
+        self.set_text_color(*ACCENT)
+        self.cell(100, 12, "TRUSTCHECK", align="L")
+        self.set_xy(100, 6)
         self.set_font("Helvetica", "", 9)
         self.set_text_color(170, 170, 170)
-        self.cell(0, 12, "Digital Content Verification Certificate", ln=True, align="R")
-        self.ln(8)
+        self.cell(100, 12, "Digital Content Verification Certificate", align="R")
+        self.set_xy(10, 33)
 
     def footer(self):
         self.set_y(-15)
         self.set_font("Helvetica", "I", 8)
         self.set_text_color(128, 128, 128)
-        self.cell(0, 10, f"Page {self.page_no()}/{{nb}} | Generated {datetime.datetime.now().strftime('%Y-%m-%d %H:%M UTC')}",
-                  align="C")
+        self.cell(0, 10, f"Page {self.page_no()}/{{nb}} | Generated {self.generated_at}", align="C")
 
 
-def _generate_qr(data: str) -> str:
-    """Generate a QR code image and return the temp file path."""
-    qr = qrcode.QRCode(version=1, box_size=6, border=2)
+def _qr_image(data: str):
+    qr = qrcode.QRCode(version=None, box_size=6, border=2, error_correction=qrcode.constants.ERROR_CORRECT_M)
     qr.add_data(data)
     qr.make(fit=True)
     img = qr.make_image(fill_color="#00C853", back_color="#0E1117")
-    tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
-    img.save(tmp.name)
-    return tmp.name
+    return img.get_image() if hasattr(img, "get_image") else img
 
 
-def _add_section(pdf: FPDF, title: str, color: tuple = (0, 200, 83)):
-    """Add a styled section header."""
+def _section(pdf: FPDF, title: str, color: tuple = ACCENT):
+    if pdf.get_y() > 250:
+        pdf.add_page()
     pdf.set_font("Helvetica", "B", 13)
     pdf.set_text_color(*color)
-    pdf.cell(0, 10, title, ln=True)
+    pdf.cell(0, 10, pdf_text(title, 80), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.set_draw_color(*color)
-    pdf.line(pdf.get_x(), pdf.get_y(), pdf.get_x() + 180, pdf.get_y())
+    pdf.line(pdf.l_margin, pdf.get_y(), pdf.w - pdf.r_margin, pdf.get_y())
     pdf.ln(3)
     pdf.set_text_color(50, 50, 50)
     pdf.set_font("Helvetica", "", 10)
 
 
-def _add_kv(pdf: FPDF, key: str, value: str):
-    """Add a key-value row."""
+def _kv(pdf: FPDF, key: str, value: Any, width: float = 0, max_chars: int = 300):
+    pdf.set_x(pdf.l_margin)
     pdf.set_font("Helvetica", "B", 10)
-    pdf.cell(55, 7, f"{key}:", ln=False)
+    pdf.cell(55, 7, pdf_text(f"{key}:", 60))
     pdf.set_font("Helvetica", "", 10)
-    pdf.multi_cell(0, 7, str(value))
+    pdf.multi_cell(width, 7, pdf_text(value, max_chars), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+
+
+def _paragraph(pdf: FPDF, text: Any, max_chars: int = 800, style: str = ""):
+    if not text:
+        return
+    pdf.set_x(pdf.l_margin)
+    pdf.set_font("Helvetica", style, 9)
+    pdf.multi_cell(0, 5.5, pdf_text(text, max_chars), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
 
 
 def generate_certificate(
     file_hash: str,
     filename: str,
-    authenticity_result: Optional[Dict] = None,
-    context_result: Optional[Dict] = None,
-    fact_check_result: Optional[Dict] = None,
-    geo_result: Optional[Dict] = None,
-    credibility_result: Optional[Dict] = None,
-    heatmap_result: Optional[Dict] = None,
+    authenticity_result: dict | None = None,
+    context_result: dict | None = None,
+    fact_check_result: dict | None = None,
+    geo_result: dict | None = None,
+    credibility_result: dict | None = None,
+    heatmap_result: dict | None = None,
+    synthesis_result: dict | None = None,
+    verify_url: str | None = None,
 ) -> bytes:
-    """
-    Generate a full PDF verification certificate.
-
-    Returns: PDF file as bytes
-    """
+    """Build the PDF certificate and return it as bytes."""
+    now = datetime.datetime.now(datetime.UTC)
     pdf = TrustCheckCertificate()
+    pdf.generated_at = now.strftime("%Y-%m-%d %H:%M UTC")
     pdf.alias_nb_pages()
-    pdf.add_page()
     pdf.set_auto_page_break(auto=True, margin=20)
+    pdf.add_page()
 
-    # ── File Identity ────────────────────────────────────────
-    _add_section(pdf, "FILE IDENTITY")
-    _add_kv(pdf, "Filename", filename)
-    _add_kv(pdf, "SHA-256 Hash", file_hash)
-    _add_kv(pdf, "Analysis Date", datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S UTC"))
-    pdf.ln(4)
-
-    # ── QR Code ──────────────────────────────────────────────
-    qr_data = f"trustcheck://verify/{file_hash[:16]}"
-    qr_path = _generate_qr(qr_data)
+    # File identity, with the QR code to the right of it.
+    qr_data = verify_url or f"sha256:{file_hash}"
     try:
-        pdf.image(qr_path, x=160, y=35, w=35)
-    except Exception:
-        pass
-    finally:
-        try:
-            os.unlink(qr_path)
-        except OSError:
-            pass
+        pdf.image(_qr_image(qr_data), x=160, y=33, w=38)
+    except Exception as exc:  # the certificate is still valid without the QR code
+        logger.warning("QR code rendering failed (%s)", type(exc).__name__)
+    _section(pdf, "FILE IDENTITY")
+    identity_width = 95
+    _kv(pdf, "Filename", filename or "uploaded file", identity_width, 120)
+    _kv(pdf, "SHA-256", file_hash[:32], identity_width)
+    pdf.set_x(pdf.l_margin + 55)
+    pdf.multi_cell(identity_width, 7, pdf_text(file_hash[32:64]), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    _kv(pdf, "Analysis date", now.strftime("%Y-%m-%d %H:%M:%S UTC"), identity_width)
+    pdf.set_y(max(pdf.get_y(), 75))
+    pdf.ln(2)
 
-    # ── Axis A: Content Authenticity ─────────────────────────
-    if authenticity_result:
-        _add_section(pdf, "AXIS A: CONTENT AUTHENTICITY")
-        _add_kv(pdf, "Verdict", authenticity_result.get("verdict", "N/A").replace("_", " ").title())
-        _add_kv(pdf, "Confidence", f"{authenticity_result.get('confidence', 0):.1%}")
-        _add_kv(pdf, "Model", authenticity_result.get("model_used", "N/A"))
-        details = authenticity_result.get("details", "")
-        if details:
-            pdf.set_font("Helvetica", "", 9)
-            pdf.multi_cell(0, 6, details)
+    if synthesis_result:
+        risk_level = str(synthesis_result.get("risk_level") or "").upper()
+        color = RED if risk_level in ("CRITICAL", "HIGH") else AMBER if risk_level == "MEDIUM" else ACCENT
+        _section(pdf, "OVERALL VERDICT", color)
+        _kv(pdf, "Verdict", _label(synthesis_result.get("verdict")))
+        if synthesis_result.get("trust_score") is not None:
+            _kv(pdf, "Trust score", f"{synthesis_result.get('trust_score')} / 100")
+        _kv(pdf, "Risk level", f"{risk_level or 'N/A'} ({_pct(synthesis_result.get('risk_score'))})")
+        if synthesis_result.get("confidence") is not None:
+            _kv(pdf, "Confidence", _pct(synthesis_result.get("confidence")))
+        _paragraph(pdf, synthesis_result.get("narrative") or synthesis_result.get("reasoning"), 900, "I")
         pdf.ln(4)
 
-    # ── Axis B: Contextual Consistency ───────────────────────
+    if authenticity_result:
+        _section(pdf, "AXIS A: CONTENT AUTHENTICITY")
+        _kv(pdf, "Verdict", _label(authenticity_result.get("verdict")))
+        _kv(pdf, "Confidence", _pct(authenticity_result.get("confidence", 0)))
+        _kv(pdf, "Model", authenticity_result.get("model_used", "N/A"), 0, 120)
+        _paragraph(pdf, authenticity_result.get("details"), 700)
+        pdf.ln(4)
+
     if context_result:
-        _add_section(pdf, "AXIS B.1: CONTEXTUAL CONSISTENCY", (255, 145, 0))
-        _add_kv(pdf, "Verdict", context_result.get("verdict", "N/A").title())
-        _add_kv(pdf, "Match Score", f"{context_result.get('match_score', 0):.1%}")
-        analysis = context_result.get("analysis", "")
-        if analysis:
-            pdf.set_font("Helvetica", "", 9)
-            pdf.multi_cell(0, 6, analysis)
+        _section(pdf, "AXIS B.1: CONTEXTUAL CONSISTENCY", AMBER)
+        _kv(pdf, "Verdict", _label(context_result.get("verdict")))
+        _kv(pdf, "Match score", _pct(context_result.get("match_score", 0)))
+        _paragraph(pdf, context_result.get("analysis"), 700)
         pdf.ln(4)
 
     if fact_check_result:
-        _add_section(pdf, "AXIS B.2: FACT CHECK", (255, 145, 0))
-        _add_kv(pdf, "Verdict", fact_check_result.get("verdict", "N/A").replace("_", " ").title())
-        _add_kv(pdf, "Score", f"{fact_check_result.get('score', 0):.1%}")
-        _add_kv(pdf, "Source", fact_check_result.get("source", "N/A"))
-        details = fact_check_result.get("details", "")
-        if details:
-            pdf.set_font("Helvetica", "", 9)
-            pdf.multi_cell(0, 6, details[:500])
+        _section(pdf, "AXIS B.2: FACT CHECK", AMBER)
+        _kv(pdf, "Verdict", _label(fact_check_result.get("verdict")))
+        _kv(pdf, "Score", _pct(fact_check_result.get("score", 0)))
+        _kv(pdf, "Source", fact_check_result.get("source", "N/A"), 0, 80)
+        _paragraph(pdf, fact_check_result.get("details"), 500)
         pdf.ln(4)
 
     if geo_result:
-        _add_section(pdf, "AXIS B.3: GEOLOCATION", (255, 145, 0))
-        _add_kv(pdf, "GPS Data", "Found" if geo_result.get("has_gps") else "Not Found")
-        loc = geo_result.get("geocoded_location", {})
+        _section(pdf, "AXIS B.3: GEOLOCATION", AMBER)
+        _kv(pdf, "GPS data", "Found" if geo_result.get("has_gps") else "Not found")
+        loc = geo_result.get("geocoded_location") or {}
         if loc:
-            _add_kv(pdf, "Location", loc.get("display_name", "N/A"))
-        _add_kv(pdf, "Verdict", geo_result.get("verdict", "N/A").replace("_", " ").title())
+            _kv(pdf, "Location", loc.get("display_name", "N/A"), 0, 200)
+        comparison = geo_result.get("location_comparison") or {}
+        if comparison.get("distance_km") is not None:
+            _kv(pdf, "Distance to claim", f"{comparison['distance_km']} km")
+        _kv(pdf, "Verdict", _label(geo_result.get("verdict")))
         pdf.ln(4)
 
-    # ── Axis ELA: Image Forensics Heatmap ─────────────────────
     if heatmap_result:
-        _add_section(pdf, "FORENSIC ERROR LEVEL ANALYSIS (ELA)", (156, 39, 176))
-        _add_kv(pdf, "Method", heatmap_result.get("method", "ELA").upper())
-        _add_kv(pdf, "Avg Error Level", f"{heatmap_result.get('ela_mean', 0):.2f}")
-        _add_kv(pdf, "Max Error Level", f"{heatmap_result.get('ela_max', 0):.2f}")
-        
-        hotspots = heatmap_result.get("hotspots", [])
-        _add_kv(pdf, "Hotspots Detected", str(len(hotspots)))
-        
-        assessment = heatmap_result.get("overall_assessment", "")
-        if assessment:
-            pdf.set_font("Helvetica", "I", 9)
-            pdf.multi_cell(0, 6, f"Assessment: {assessment}")
+        _section(pdf, "ERROR LEVEL ANALYSIS (ELA)", PURPLE)
+        _kv(pdf, "Method", str(heatmap_result.get("method", "ELA")).upper(), 0, 60)
+        try:
+            _kv(pdf, "Avg error level", f"{float(heatmap_result.get('ela_mean', 0) or 0):.3f}")
+            _kv(pdf, "Max error level", f"{float(heatmap_result.get('ela_max', 0) or 0):.3f}")
+        except (TypeError, ValueError):
+            pass
+        _kv(pdf, "Hotspots detected", str(len(heatmap_result.get("hotspots") or [])))
+        _paragraph(pdf, heatmap_result.get("overall_assessment"), 400, "I")
         pdf.ln(4)
 
-    # ── Axis C: Source Credibility ───────────────────────────
     if credibility_result:
-        _add_section(pdf, "AXIS C: SOURCE CREDIBILITY", (33, 150, 243))
-        _add_kv(pdf, "Verdict", credibility_result.get("verdict", "N/A").replace("_", " ").title())
-        _add_kv(pdf, "Score", f"{credibility_result.get('credibility_score', 0):.1%}")
-        _add_kv(pdf, "Bias", f"{credibility_result.get('bias_direction', 'N/A')} ({credibility_result.get('bias_severity', 'N/A')})")
-        analysis = credibility_result.get("analysis", "")
-        if analysis:
-            pdf.set_font("Helvetica", "", 9)
-            pdf.multi_cell(0, 6, analysis[:500])
-
-        risks = credibility_result.get("risk_indicators", [])
+        _section(pdf, "AXIS C: SOURCE CREDIBILITY", BLUE)
+        _kv(pdf, "Verdict", _label(credibility_result.get("verdict")))
+        _kv(pdf, "Score", _pct(credibility_result.get("credibility_score", 0)))
+        _kv(
+            pdf,
+            "Bias",
+            f"{credibility_result.get('bias_direction', 'N/A')} "
+            f"({credibility_result.get('bias_severity', 'N/A')})",
+            0,
+            80,
+        )
+        _paragraph(pdf, credibility_result.get("analysis"), 500)
+        risks = credibility_result.get("risk_indicators") or []
         if risks:
             pdf.ln(2)
             pdf.set_font("Helvetica", "B", 9)
-            pdf.cell(0, 6, "Risk Indicators:", ln=True)
+            pdf.cell(0, 6, "Risk indicators:", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
             pdf.set_font("Helvetica", "", 9)
-            for r in risks[:5]:
-                pdf.cell(0, 5, f"  - {r}", ln=True)
+            for risk in risks[:6]:
+                pdf.multi_cell(0, 5, pdf_text(f"  - {risk}", 200), new_x=XPos.LMARGIN, new_y=YPos.NEXT)
         pdf.ln(4)
 
-    # ── Disclaimer ───────────────────────────────────────────
     pdf.ln(6)
     pdf.set_font("Helvetica", "I", 8)
     pdf.set_text_color(128, 128, 128)
-    pdf.multi_cell(0, 5,
-        "DISCLAIMER: This report is generated by AI-assisted analysis tools and should be used "
-        "as one input among many in verification workflows. Results are probabilistic, not definitive. "
-        "MenaCraft TrustCheck is a hackathon project and makes no guarantees of accuracy."
+    pdf.multi_cell(
+        0,
+        5,
+        "DISCLAIMER: This report is produced by automated forensic and machine-learning analysis. "
+        "Results are probabilistic, not definitive, and should be used as one input among many in a "
+        "verification workflow.",
+        new_x=XPos.LMARGIN,
+        new_y=YPos.NEXT,
     )
-
-    # Return PDF bytes
-    return pdf.output()
+    return bytes(pdf.output())
