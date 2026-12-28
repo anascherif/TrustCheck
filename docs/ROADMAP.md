@@ -144,14 +144,14 @@ Effort scale: **S** up to 3 days, **M** 1-2 weeks, **L** 3+ weeks (one developer
 **Effort.** M. **Dependencies.** None.
 
 #### 2.5 Video: faces, temporal consistency and lip-sync
-**Why it matters.** `video_analyzer.py` scores up to 20 sampled frames with the image pipeline (including a vision-LLM call per frame) and ignores the audio track. Face swaps and lip-synced dubbing, the most common video fakes, are not targeted.
+**Why it matters.** `video_analyzer.py` scores sampled frames with the math detectors only (the vision LLM per frame is opt-in through `TRUSTCHECK_VIDEO_USE_LLM`) and ignores the audio track. Face swaps and lip-synced dubbing, the most common video fakes, are not targeted.
 
 **What to build.**
 - Faces: MediaPipe Face Detector (Apache-2.0), IoU tracks per segment, crops scored by a face-forgery classifier trained with DeepfakeBench baselines (Xception/EfficientNet) and exported to ONNX. Training-data licences restrict use (section 5).
 - Temporal: optical-flow (OpenCV Farneback) warping error and landmark jitter along face tracks, flagging spikes at blend boundaries.
 - Audio: extract the track with ffmpeg (already optional in the Dockerfile) and run `voice_analyzer.analyze_voice`, aligned to the frame timeline.
 - Lip-sync: SyncNet-style audio-visual offset and confidence per window (check the weights' licence). Low sync is a signal, not a verdict: dubbing and poor recordings also lower it.
-- Cost: vision LLM on a few keyframes only.
+- Cost: if the vision LLM is turned back on for video, use it on a few keyframes only.
 
 **Success metric.** AUROC and TPR at 1% FPR on held-out FaceForensics++ manipulation types and on Celeb-DF (cross-dataset); lip-sync AUROC on FakeAVCeleb.
 
