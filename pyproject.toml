@@ -1,0 +1,145 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "trustcheck"
+version = "0.2.0"
+description = "Multi-axis media forensics: AI-generated image, voice and video detection, context and source credibility checks."
+readme = "README.md"
+requires-python = ">=3.11"
+keywords = ["forensics", "deepfake-detection", "osint", "fastapi", "misinformation"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Framework :: FastAPI",
+    "Topic :: Multimedia :: Graphics",
+    "Topic :: Security",
+]
+# Dependencies live in the requirements files so pip, Docker, CI and
+# Dependabot share a single source of truth.
+dynamic = ["dependencies", "optional-dependencies"]
+
+[project.urls]
+Repository = "https://github.com/anascherif/TrustCheck"
+
+[tool.setuptools.dynamic]
+dependencies = { file = ["requirements-core.txt"] }
+optional-dependencies.ml = { file = ["requirements-ml.txt"] }
+optional-dependencies.dev = { file = ["requirements-dev.txt"] }
+
+[tool.setuptools]
+# TrustCheck is an application, not a library: `pip install .[ml]` installs
+# the dependencies only; the code runs from the repository / container.
+py-modules = []
+packages = []
+
+# ─────────────────────────────────────────────────────────────
+# Ruff (lint + format)
+# ─────────────────────────────────────────────────────────────
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+extend-exclude = ["frontend", "node_modules", ".venv", "venv"]
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors
+    "F",    # pyflakes
+    "W",    # pycodestyle warnings
+    "I",    # isort
+    "B",    # flake8-bugbear
+    "UP",   # pyupgrade
+    "S",    # flake8-bandit (security)
+    "SIM",  # flake8-simplify
+    "RUF",  # ruff-specific
+]
+ignore = [
+    "E501",    # line length is handled by the formatter
+    "RUF001",  # unicode in strings is intentional (UI copy, symbols)
+    "RUF002",
+    "RUF003",
+    "S311",    # `random` is fine for non-cryptographic jitter / sampling
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105", "S106", "S108", "B011"]
+"scripts/**" = ["S101", "S113"]
+
+[tool.ruff.lint.flake8-bugbear]
+# FastAPI dependency/parameter markers are intended as default arguments.
+extend-immutable-calls = [
+    "fastapi.Body",
+    "fastapi.Depends",
+    "fastapi.File",
+    "fastapi.Form",
+    "fastapi.Header",
+    "fastapi.Path",
+    "fastapi.Query",
+    "fastapi.Security",
+]
+
+[tool.ruff.lint.isort]
+combine-as-imports = true
+
+[tool.ruff.format]
+quote-style = "double"
+docstring-code-format = true
+
+# ─────────────────────────────────────────────────────────────
+# Pytest / coverage
+# ─────────────────────────────────────────────────────────────
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+addopts = ["-ra", "--strict-markers", "--strict-config"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "slow: heavy tests (model downloads, large media)",
+    "network: requires outbound network access",
+    "integration: requires a running server",
+]
+filterwarnings = [
+    "ignore::DeprecationWarning:audioread.*",
+    "ignore::DeprecationWarning:librosa.*",
+]
+
+[tool.coverage.run]
+source = ["."]
+branch = true
+omit = [
+    "tests/*",
+    "scripts/*",
+    "frontend/*",
+    ".venv/*",
+    "venv/*",
+]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+exclude_also = [
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+]
+
+# ─────────────────────────────────────────────────────────────
+# Mypy
+# ─────────────────────────────────────────────────────────────
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true
+check_untyped_defs = false
+exclude = ["^frontend/", "^build/", "^\\.venv/"]
+
+# ─────────────────────────────────────────────────────────────
+# Bandit
+# ─────────────────────────────────────────────────────────────
+[tool.bandit]
+exclude_dirs = ["tests", "frontend", ".venv", "venv", "node_modules"]

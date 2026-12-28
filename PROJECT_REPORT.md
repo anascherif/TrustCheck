@@ -33,7 +33,7 @@ All forensic reports (Visual, Acoustic, Contextual, Metadata, Credibility) are s
 3.  **Delivers Narrative Verdicts**: Translates complex forensic data into 2-sentence actionable conclusions for the user.
 
 ## 🎨 Premium "Investigation Room" Dashboard
-- **Next.js 15+ Core**: A high-performance, reactive OSINT dashboard built with modern React.
+- **Next.js 16 Core**: A high-performance, reactive OSINT dashboard built with modern React.
 - **Cyber-Forensic Aesthetic**: Glassmorphism, neon green/cyan accents, and real-time scanning animations.
 - **Holographic Visualization**: Real-time status pulses for providers and dynamic "heartbeat" animations during forensic analysis.
 - **Static Scalability**: Built with 'next export' to ensure it can be served at zero-cost by the FastAPI engine on any port.
@@ -44,4 +44,4 @@ All forensic reports (Visual, Acoustic, Contextual, Metadata, Credibility) are s
 - **Advanced Video Deepfake temporal checks**: Detect frame-to-frame F0 inconsistencies.
 
 ---
-**Prepared by Antigravity AI for the MenaCraft Hackathon — 2026**
+**Prepared by the TrustCheck team for the MenaCraft Hackathon — 2026**

@@ -1,50 +1,14 @@
 # ══════════════════════════════════════════════════════════════
-# MENACRAFT TRUSTCHECK — Dependencies (Backend API)
+# TrustCheck — full product (default install)
+#
+#   CPU-only (recommended, ~250 MB of torch instead of ~2 GB):
+#     pip install "torch>=2.13,<3" "torchvision>=0.28,<1" --index-url https://download.pytorch.org/whl/cpu
+#     pip install -r requirements.txt
+#   or simply:  make install
+#
+# Slim API-only install (no PyTorch / librosa; the VAE detector and voice
+# analysis report themselves as unavailable):
+#     pip install -r requirements-core.txt
 # ══════════════════════════════════════════════════════════════
-
-# --- API Framework ---
-fastapi>=0.110.0
-uvicorn[standard]>=0.29.0
-python-multipart>=0.0.9
-
-# --- Outbound API Calls (Groq, DeepSeek, OpenRouter, HF, Google, OSM) ---
-requests>=2.31.0
-
-# --- Computer Vision ---
-opencv-python>=4.9.0
-Pillow>=10.2.0
-
-# --- PDF Report Generation ---
-fpdf2>=2.7.8
-
-# --- Visualization ---
-matplotlib>=3.8.0
-
-# --- QR Code Generation ---
-qrcode[pil]>=7.4
-
-# --- EXIF Metadata Extraction ---
-piexif>=1.1.3
-
-# --- Audio Forensics ---
-librosa>=0.10.1
-soundfile>=0.12.1
-audioread>=3.0.1
-pydub>=0.25.1
-
-
-# --- Utilities ---
-numpy>=1.26.0
-python-dotenv>=1.0.0
-supabase>=2.4.0
-httpx>=0.27.0
-
-# --- Latent Manifold AI Image Detector (Math-based, FREE, CPU-safe) ---
-# PyTorch CPU-only build (~230 MB vs ~2 GB for CUDA). If you have an NVIDIA
-# GPU, replace with: pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
-torch>=2.1.0
-torchvision>=0.16.0
-# HuggingFace Diffusers — loads the Stable Diffusion VAE (stabilityai/sd-vae-ft-mse)
-diffusers>=0.26.0
-transformers>=4.37.0
-accelerate>=0.27.0
+-r requirements-core.txt
+-r requirements-ml.txt

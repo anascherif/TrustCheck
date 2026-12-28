@@ -1,0 +1,38 @@
+# ══════════════════════════════════════════════════════════════
+# TrustCheck — core runtime dependencies (API, image/video forensics,
+# reports, storage). Installs without PyTorch.
+#
+# Most users want the full product instead:  pip install -r requirements.txt
+# Bounds: floor = oldest version without known security advisories that the
+# code supports; cap = next major version.
+# ══════════════════════════════════════════════════════════════
+
+# --- API framework ---
+fastapi>=0.164.0,<1.0
+starlette>=1.6.0,<2.0           # multiple 2025-2026 advisories fixed up to 1.3.1; fastapi>=0.164 needs 1.6
+uvicorn[standard]>=0.30.0,<1.0
+python-multipart>=0.0.31,<1.0   # ReDoS / path traversal / parser DoS fixes (latest PYSEC-2026-3040)
+pydantic>=2.7,<3.0
+
+# --- Outbound HTTP (LLM providers, fact-check, geocoding) ---
+requests>=2.33.0,<3.0           # CVE-2024-35195, CVE-2024-47081, PYSEC-2026-2275
+urllib3>=2.8.0,<3.0             # transitive (requests); 2025-2026 redirect/decompression advisories
+huggingface_hub>=0.24.0,<3.0    # InferenceClient (remote AI-image classifiers)
+
+# --- Computer vision / imaging ---
+numpy>=1.26.0,<3.0
+opencv-python-headless>=4.10.0.84,<6.0   # headless: no libGL/X11 needed on servers
+Pillow>=13.0.0,<14.0            # many 2026 decoder advisories fixed in 12.x/13.0
+piexif>=1.1.3,<2.0
+matplotlib>=3.8.0,<4.0
+
+# --- Audio I/O (decoding is used by the voice analyzer) ---
+soundfile>=0.12.1,<1.0
+
+# --- Reports ---
+fpdf2>=2.8.8,<3.0               # CVE-2026-114609/114610
+qrcode[pil]>=7.4,<9.0
+
+# --- Config / storage ---
+python-dotenv>=1.2.2,<2.0       # PYSEC-2026-2270
+supabase>=2.10.0,<3.0

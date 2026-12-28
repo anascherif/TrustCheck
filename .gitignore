@@ -1,34 +1,70 @@
-# Python
+# ── Python ─────────────────────────────────────────────────────
 __pycache__/
 *.py[cod]
 *$py.class
-venv/
-.venv/
-.env
-
-# Node.js
-node_modules/
-.next/
-out/
+*.egg-info/
+.eggs/
 build/
 dist/
+venv/
+.venv/
+.python-version
+
+# ── Tooling caches & reports ───────────────────────────────────
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.hypothesis/
+.tox/
+.nox/
+bandit-report.*
+pip-audit-report.*
+
+# ── Secrets / local config ─────────────────────────────────────
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# ── Node.js / Next.js (frontend/) ──────────────────────────────
+node_modules/
+.next/
+frontend/out/
+frontend/.next/
+*.tsbuildinfo
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 .pnpm-debug.log*
 
-# OSINT Data
+# ── Runtime data (uploads, temp media, model caches) ───────────
+# Media ignores are scoped to runtime folders so README images (docs/)
+# and test fixtures (tests/fixtures/) can still be committed.
 temp_audio/
 temp_video/
 frames/
-*.png
-*.jpg
-*.jpeg
-*.mp3
-*.wav
-*.mp4
+uploads/
+tmp/
+.cache/
+hf_cache/
+/*.png
+/*.jpg
+/*.jpeg
+/*.webp
+/*.mp3
+/*.wav
+/*.mp4
+/*.pdf
+*.log
 
-# IDEs
+# ── IDEs / OS ──────────────────────────────────────────────────
 .vscode/
 .idea/
+*.swp
 .DS_Store
+Thumbs.db

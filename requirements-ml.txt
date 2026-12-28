@@ -1,0 +1,25 @@
+# ══════════════════════════════════════════════════════════════
+# TrustCheck — ML / signal-processing dependencies
+# (latent-manifold VAE detector, voice forensics).
+#
+# PyTorch: the PyPI wheel for Linux bundles CUDA (~2 GB). For a CPU-only
+# machine install torch FIRST from the PyTorch CPU index, then this file:
+#
+#   pip install "torch>=2.13,<3" "torchvision>=0.28,<1" --index-url https://download.pytorch.org/whl/cpu
+#   pip install -r requirements.txt
+#
+# (`make install` does exactly this.) For NVIDIA GPUs use the matching
+# CUDA index instead (see https://pytorch.org/get-started/locally/).
+# ══════════════════════════════════════════════════════════════
+
+torch>=2.13.0,<3.0              # CVE-2025-32434 (torch.load RCE) and later 2025-2026 advisories
+torchvision>=0.28.0,<1.0        # pairs with torch 2.13
+diffusers>=0.38.0,<1.0          # AutoencoderKL (stabilityai/sd-vae-ft-mse); PYSEC-2026-40/41/2446
+accelerate>=1.15.0,<2.0         # low-memory model loading; CVE-2026-69112 (<=1.14 path traversal)
+safetensors>=0.4.3,<1.0
+jinja2>=3.1.6,<4.0              # transitive (torch); CVE-2024-56201/56326, CVE-2025-27516
+
+# --- Voice forensics ---
+librosa>=0.10.2,<2.0
+scipy>=1.11.0,<2.0              # spectral estimates (scipy.signal.welch)
+audioread>=3.0.1,<4.0           # ffmpeg fallback decoder for mp3/m4a/webm
