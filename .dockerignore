@@ -1,0 +1,73 @@
+# Keep the build context small and free of secrets.
+.git
+.gitignore
+.github
+.gitattributes
+.pre-commit-config.yaml
+.editorconfig
+Dockerfile
+docker-compose*.yml
+.dockerignore
+
+# Secrets / local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Python artefacts and tool caches
+**/__pycache__
+**/*.py[cod]
+.venv
+venv
+*.egg-info
+build
+dist
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.coverage
+.coverage.*
+coverage.xml
+htmlcov
+.hypothesis
+
+# Node / Next.js (stage 1 runs npm ci itself)
+**/node_modules
+frontend/.next
+frontend/out
+**/*.tsbuildinfo
+npm-debug.log*
+
+# Not needed at runtime
+tests
+scripts
+docs
+*.md
+!README.md
+Makefile
+run.ps1
+
+# Runtime data and local media
+temp_audio
+temp_video
+frames
+uploads
+tmp
+hf_cache
+.cache
+*.log
+/*.png
+/*.jpg
+/*.jpeg
+/*.mp3
+/*.wav
+/*.mp4
+/*.pdf
+
+# IDE / OS
+.vscode
+.idea
+.DS_Store
+Thumbs.db
