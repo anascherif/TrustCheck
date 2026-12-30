@@ -12,6 +12,7 @@
   <img src="https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white" alt="Python 3.11+">
   <img src="https://img.shields.io/badge/Next.js-16-000000?logo=nextdotjs&logoColor=white" alt="Next.js 16">
   <img src="https://img.shields.io/badge/docker-ready-2496ED?logo=docker&logoColor=white" alt="Docker">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License: MIT"></a>
 </p>
 
 ## What it is
@@ -306,9 +307,7 @@ setup, the checks to run before you push, and how to update the diagrams.
 
 ## Acknowledgements
 
-TrustCheck started at the MenaCraft Hackathon 2026 as the project of the
-[menacraft-team-trustcheck](https://github.com/menacraft-team-trustcheck) team,
-mohamedazizabbes and Cherif Anes Abd El Malek, and is maintained by
+TrustCheck started at the MenaCraft Hackathon 2026 and is maintained by
 [anascherif](https://github.com/anascherif).
 
 The reconstruction test follows Ricker, Lukovnikov and Fischer, *AEROBLADE:
@@ -319,5 +318,4 @@ OpenStreetMap Nominatim.
 
 ## License
 
-No license has been chosen yet, so all rights are reserved by default. The authors
-should add a `LICENSE` file before others reuse the code.
+TrustCheck is released under the [MIT License](LICENSE).

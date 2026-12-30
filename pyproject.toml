@@ -8,6 +8,8 @@ version = "0.2.0"
 description = "Multi-axis media forensics: AI-generated image, voice and video detection, context and source credibility checks."
 readme = "README.md"
 requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
 keywords = ["forensics", "deepfake-detection", "osint", "fastapi", "misinformation"]
 classifiers = [
     "Programming Language :: Python :: 3",
