@@ -41,7 +41,7 @@ COPY requirements.txt requirements-core.txt requirements-ml.txt ./
 # torch/torchvision are installed alone from the CPU index (--index-url, not
 # --extra-index-url), so application packages always resolve from PyPI.
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install --upgrade pip \
+    pip install --upgrade pip setuptools \
     && if [ "$INSTALL_ML" = "true" ]; then \
          pip install "torch>=2.13,<3" "torchvision>=0.28,<1" --index-url "$TORCH_INDEX_URL" \
          && pip install -r requirements.txt ; \

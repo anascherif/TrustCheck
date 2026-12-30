@@ -178,6 +178,8 @@ jobs:
       - name: Install app dependencies into an isolated venv
         run: |
           python -m venv /tmp/app-venv
+          # The audit scans this venv, so its own pip and setuptools must be current too.
+          /tmp/app-venv/bin/python -m pip install --upgrade pip setuptools
           /tmp/app-venv/bin/python -m pip install "$TORCH_SPEC" "$TORCHVISION_SPEC" --index-url "$TORCH_INDEX_URL"
           /tmp/app-venv/bin/python -m pip install -r requirements.txt
       - name: Install audit tools
